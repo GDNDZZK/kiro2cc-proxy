@@ -24,9 +24,13 @@ fn test_model_max_output_tokens_opus_5() {
     // 点号变体
     assert_eq!(model_max_output_tokens("claude-haiku.5.5"), 128000);
 
-    // 回归：非 5.5 的 haiku-5.x 走标准 64K 档
+    // 5.5 之前的 haiku 走标准 64K 档；5.5 之后的版本沿用 5.5 的档位
     assert_eq!(model_max_output_tokens("claude-haiku-5.0"), 64000);
-    assert_eq!(model_max_output_tokens("claude-haiku-5.6"), 64000);
+    assert_eq!(model_max_output_tokens("claude-haiku-5.6"), 128000);
+
+    // 新版本沿用同家族最新档位，不需要改代码
+    assert_eq!(model_max_output_tokens("claude-opus-5.6"), 128000);
+    assert_eq!(model_max_output_tokens("claude-sonnet-5.6"), 64000);
 
     // 回归：其他档位不变
     assert_eq!(model_max_output_tokens("claude-opus-4.6"), 64000);
@@ -464,6 +468,30 @@ fn test_additional_fields_skipped_for_unsupported_third_party_models() {
         !additional_fields_skipped("minimax-m2.1"),
         "minimax-m2.1 实测支持该字段，不应跳过"
     );
+}
+
+#[test]
+fn test_additional_fields_skipped_defaults_to_skip_for_new_third_party_models() {
+    use super::super::thinking::additional_fields_skipped;
+
+    // 新增的第三方模型不用改名单：默认跳过
+    for model in ["deepseek-4", "glm-6", "kimi-k4", "grok-5"] {
+        assert!(additional_fields_skipped(model), "{model} 应默认跳过");
+    }
+
+    // 自家模型（Claude 非 4.5 代际、GPT、auto）不受影响
+    for model in [
+        "claude-sonnet-5.5",
+        "claude-opus-5.6",
+        "claude-sonnet-5.6",
+        "gpt-5.6-sol",
+        "auto",
+    ] {
+        assert!(!additional_fields_skipped(model), "{model} 不应跳过");
+    }
+
+    // 4.5 代际仍然跳过
+    assert!(additional_fields_skipped("claude-haiku-4.5"));
 }
 
 fn wire_record_request(

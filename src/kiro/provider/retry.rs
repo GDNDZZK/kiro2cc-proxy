@@ -173,6 +173,9 @@ mod tests {
     }
 }
 
+/// 强制灌号模式下单次等待的上限
+const HAMMER_MAX_RETRY_DELAY: Duration = Duration::from_secs(4);
+
 /// 强制灌号模式下当前粘住的账号及其计时与汇总计数
 struct HammerPin {
     ctx: CallContext,
@@ -278,7 +281,7 @@ impl KiroProvider {
         Ok(ctx)
     }
 
-    /// 强制灌号收到 429 时的处理：零延迟粘号重试，超 `switch_after` 秒后切号。
+    /// 强制灌号收到 429 时的处理：粘住当前账号重试，超 `switch_after` 秒后切号。
     /// 返回 `true` 表示当前账号已超时并应释放粘号。
     fn on_hammer_429(
         &self,
@@ -297,7 +300,7 @@ impl KiroProvider {
             tracing::info!(
                 credential_id = cred_id,
                 switch_after_secs,
-                "强制灌号：账号 #{} 收到 429，开始零延迟高频重试（超时 {}s 换号）",
+                "强制灌号：账号 #{} 收到 429，退避后持续重试（超时 {}s 换号）",
                 cred_id,
                 switch_after_secs
             );
@@ -401,8 +404,14 @@ impl KiroProvider {
                     break;
                 }
             }
+            // 强灌模式沿用正常的退避节奏，但单次等待封顶
+            let max_delay = if hammering {
+                HAMMER_MAX_RETRY_DELAY
+            } else {
+                Duration::MAX
+            };
             if let Some(delay) = backoff.take() {
-                sleep(delay).await;
+                sleep(delay.min(max_delay)).await;
             }
 
             // 选号或复用强灌粘住的账号
@@ -482,53 +491,53 @@ impl KiroProvider {
             };
             let cred_id = ctx.id;
 
-            // 换到本次请求内未限流的账号立即发送；只有重回被上游限流的账号（没有别的可换）才退避
-            if !hammering && upstream_throttled.contains(&cred_id) {
-                sleep(Self::throttle_delay(throttle_rehits)).await;
+            // 换到本次请求内未限流的账号立即发送；重回被上游限流的账号时先退避
+            if upstream_throttled.contains(&cred_id) {
+                sleep(Self::throttle_delay(throttle_rehits).min(max_delay)).await;
                 throttle_rehits += 1;
             }
 
             // 选择下一个可用端点（单账号内轮询；强灌模式下忽略 30s 桶封禁）
-            let endpoint = match self.select_endpoint_with_bypass(&ctx.credentials, attempt, hammering)
-            {
-                Some(e) => e,
-                None => {
-                    // 4 桶全封或无支持当前 API 的端点：避让并尝试其它账号
-                    let endpoints: Vec<EndpointName> = self
-                        .api_endpoints(&ctx.credentials)
-                        .iter()
-                        .map(|e| e.name)
-                        .collect();
-                    let ids = endpoints
-                        .iter()
-                        .map(|n| n.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    tracing::info!(
-                        "[ENDPOINT] credential={} 端点全封（{}），避让并尝试其它账号",
-                        cred_id,
-                        ids
-                    );
-                    push_unique(&mut throttled_in_request, cred_id);
-                    push_unique(&mut upstream_throttled, cred_id);
-                    throttled = true;
-                    let err = anyhow::anyhow!(
-                        "All endpoints throttled for credential {} (tried: [{}])",
-                        cred_id,
-                        ids
-                    );
-                    if hammering {
-                        hammer_pin = None;
-                        local_failures += 1;
-                        if local_failures >= effective_pool.max(1) {
-                            return Err(err);
+            let endpoint =
+                match self.select_endpoint_with_bypass(&ctx.credentials, attempt, hammering) {
+                    Some(e) => e,
+                    None => {
+                        // 4 桶全封或无支持当前 API 的端点：避让并尝试其它账号
+                        let endpoints: Vec<EndpointName> = self
+                            .api_endpoints(&ctx.credentials)
+                            .iter()
+                            .map(|e| e.name)
+                            .collect();
+                        let ids = endpoints
+                            .iter()
+                            .map(|n| n.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        tracing::info!(
+                            "[ENDPOINT] credential={} 端点全封（{}），避让并尝试其它账号",
+                            cred_id,
+                            ids
+                        );
+                        push_unique(&mut throttled_in_request, cred_id);
+                        push_unique(&mut upstream_throttled, cred_id);
+                        throttled = true;
+                        let err = anyhow::anyhow!(
+                            "All endpoints throttled for credential {} (tried: [{}])",
+                            cred_id,
+                            ids
+                        );
+                        if hammering {
+                            hammer_pin = None;
+                            local_failures += 1;
+                            if local_failures >= effective_pool.max(1) {
+                                return Err(err);
+                            }
                         }
+                        last_error = Some(err);
+                        // 所有候选账号都已端点全封时，下一轮只能重回已限流账号，届时先退避等桶解封
+                        continue;
                     }
-                    last_error = Some(err);
-                    // 所有候选账号都已端点全封时，下一轮只能重回已限流账号，届时先退避等桶解封
-                    continue;
-                }
-            };
+                };
             tracing::debug!(
                 "[ENDPOINT] credential={} attempt={} selected={:?} host={}",
                 cred_id,
@@ -600,8 +609,8 @@ impl KiroProvider {
                 let can_switch = !small_pool && !throttled_in_request.contains(&cred_id);
                 let reserved = match self.reserve_credential(cred_id, None).await {
                     Err(_) if !can_switch => {
-                        let deadline =
-                            *queue_deadline.get_or_insert_with(|| Instant::now() + LOCAL_LIMIT_QUEUE);
+                        let deadline = *queue_deadline
+                            .get_or_insert_with(|| Instant::now() + LOCAL_LIMIT_QUEUE);
                         self.reserve_credential(cred_id, Some(deadline)).await
                     }
                     reserved => reserved,
@@ -638,6 +647,15 @@ impl KiroProvider {
             let _global_permit = self.concurrency_limit.acquire().await?;
             let _cred_permit = self.semaphore_for(cred_id).acquire_owned().await?;
 
+            // 本轮遇瞬态错误时的退避。普通模式要求还有下一次尝试；
+            // 强灌模式下已限流账号下一轮本就要等限流退避，不再叠加
+            let needs_transient_backoff = if hammering {
+                !upstream_throttled.contains(&cred_id)
+            } else {
+                attempt + 1 < attempt_limit
+            };
+            let transient_backoff = needs_transient_backoff.then(|| Self::retry_delay(attempt));
+
             // 请求体可能含敏感上下文，禁止整包入日志，只记录 URL 与长度（cr-result C6）
             tracing::debug!(
                 "[KIRO-REQUEST] url={} body_len={}",
@@ -666,11 +684,7 @@ impl KiroProvider {
                         .report_unreachable(cred_id, AccountError::new(None, &format!("{e:#}")));
                     push_unique(&mut throttled_in_request, cred_id);
                     last_error = Some(e);
-                    backoff = if hammering {
-                        Some(Self::retry_delay(attempt.min(3)))
-                    } else {
-                        (attempt + 1 < attempt_limit).then(|| Self::retry_delay(attempt))
-                    };
+                    backoff = transient_backoff;
                     continue;
                 }
             };
@@ -839,7 +853,7 @@ impl KiroProvider {
                 continue;
             }
 
-            // 429 Too Many Requests - 强灌模式零延迟粘号重试（超时换号）；
+            // 429 Too Many Requests - 强灌模式粘号重试（超时换号）；
             // 普通模式账号与端点桶记账，下一轮避开该账号（没有别的可换时退避重回）
             if status.as_u16() == 429 {
                 throttled = true;
@@ -850,6 +864,7 @@ impl KiroProvider {
                     body
                 ));
                 if hammering {
+                    push_unique(&mut upstream_throttled, cred_id);
                     let timed_out = hammer_pin.as_mut().is_some_and(|pin| {
                         self.on_hammer_429(
                             pin,
@@ -900,25 +915,22 @@ impl KiroProvider {
                     status,
                     body
                 ));
-                if hammering {
-                    if let Some(pin) = hammer_pin.as_ref()
-                        && pin.started_at.elapsed() >= hammer_switch_after
-                    {
-                        tracing::warn!(
-                            credential_id = cred_id,
-                            elapsed_secs = format_args!("{:.1}", pin.started_at.elapsed().as_secs_f64()),
-                            "强制灌号遇上游 {} 超时（{:.1}s >= {}s），切换下一账号",
-                            status,
-                            pin.started_at.elapsed().as_secs_f64(),
-                            hammer.switch_after_secs
-                        );
-                        push_unique(&mut throttled_in_request, cred_id);
-                        hammer_pin = None;
-                    }
-                    backoff = Some(Self::retry_delay(attempt.min(3)));
-                } else {
-                    backoff = (attempt + 1 < attempt_limit).then(|| Self::retry_delay(attempt));
+                if let Some(pin) = hammer_pin.as_ref()
+                    && pin.started_at.elapsed() >= hammer_switch_after
+                {
+                    tracing::warn!(
+                        credential_id = cred_id,
+                        elapsed_secs =
+                            format_args!("{:.1}", pin.started_at.elapsed().as_secs_f64()),
+                        "强制灌号遇上游 {} 超时（{:.1}s >= {}s），切换下一账号",
+                        status,
+                        pin.started_at.elapsed().as_secs_f64(),
+                        hammer.switch_after_secs
+                    );
+                    push_unique(&mut throttled_in_request, cred_id);
+                    hammer_pin = None;
                 }
+                backoff = transient_backoff;
                 continue;
             }
 
@@ -941,17 +953,13 @@ impl KiroProvider {
                 status,
                 body
             ));
-            if hammering {
-                if let Some(pin) = hammer_pin.as_ref()
-                    && pin.started_at.elapsed() >= hammer_switch_after
-                {
-                    push_unique(&mut throttled_in_request, cred_id);
-                    hammer_pin = None;
-                }
-                backoff = Some(Self::retry_delay(attempt.min(3)));
-            } else {
-                backoff = (attempt + 1 < attempt_limit).then(|| Self::retry_delay(attempt));
+            if let Some(pin) = hammer_pin.as_ref()
+                && pin.started_at.elapsed() >= hammer_switch_after
+            {
+                push_unique(&mut throttled_in_request, cred_id);
+                hammer_pin = None;
             }
+            backoff = transient_backoff;
         }
 
         // 所有重试都失败

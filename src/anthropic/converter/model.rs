@@ -1,122 +1,74 @@
 // Copyright (c) 2026 Harllan He. Licensed under MIT.
 //! Anthropic 模型名 → Kiro 模型 ID 映射
 
-/// 判断模型名是否属于 haiku 5.5（5.5 代际）。
-///
-/// 单一真源：`map_model`、`model_max_output_tokens`、`get_model_pricing`
-/// 三处共用（三者入参均为客户端原始模型名），避免判定口径漂移导致
-/// 「映射到 5.5 但按 4.5 定价」的错配。
-///
-/// 先把 `.` / 空格归一为 `-` 再匹配版本号，覆盖全部分隔符变体
-/// （与 opus 分支的 `opus-5` / `opus.5` / `opus 5` 惯例一致）：
-/// `haiku-5.5` / `haiku-5-5` / `haiku.5.5` / `haiku.5-5` / `haiku 5.5` 等；
-/// 同时不误命中 `claude-haiku-5.0` / `5.6` / `50`（原先只判主版本前缀会命中）。
-pub(crate) fn is_haiku_55(model_lower: &str) -> bool {
-    model_lower.replace(['.', ' '], "-").contains("haiku-5-5")
+use crate::model::live_models::{self, LiveModels, leading_alpha_run};
+use crate::model::model_id::ClaudeModel;
+
+/// 已由其他规则处理的模型家族，不参与按上游模型目录解析
+const FAMILIES_RESOLVED_ELSEWHERE: [&str; 3] = ["claude", "gpt", "auto"];
+
+/// 模型映射：将 Anthropic 模型名映射到 Kiro 模型 ID，上游模型目录取最近一次发布的快照
+pub fn map_model(model: &str) -> Option<String> {
+    map_model_with(model, &live_models::current())
 }
 
-/// 模型映射：将 Anthropic 模型名映射到 Kiro 模型 ID
+/// `map_model` 的显式目录版本
 ///
-/// 按照用户要求：
-/// - sonnet 5.6/5-6 → claude-sonnet-5.6
-/// - sonnet 5.5/5-5 → claude-sonnet-5.5
-/// - sonnet 4.6/4-6 → claude-sonnet-4.6
-/// - 其他 sonnet → claude-sonnet-4.5
-/// - opus 5.5/5-5 → claude-opus-5.5
-/// - opus 5/5 → claude-opus-5
-/// - opus 4.5/4-5 → claude-opus-4.5
-/// - 其他 opus → claude-opus-4.6
-/// - haiku 5.5/5-5 → claude-haiku-5.5
-/// - 其他 haiku → claude-haiku-4.5
-pub fn map_model(model: &str) -> Option<String> {
-    let model_lower = model.to_lowercase();
+/// - Claude 模型名按「家族 + 版本号」解析为规范 ID（如 `claude-sonnet-5-6` → `claude-sonnet-5.6`），
+///   新代际无需改代码。上游没有的版本不会被改写成别的版本，由上游明确报错。
+/// - 已退役代际（3.x、opus 4 / 4.1、haiku 4）和不带版本号的名字落到仍在服务的同家族模型，
+///   见 `model_id::RETIRED_GENERATIONS`。
+/// - 其他模型按上游模型目录解析：名字与某个上游 ID 相同就用它，否则取名字里出现的家族
+///   （如 `glm`、`kimi`）在目录里最新的一个。
+/// - 目录里找不到的剥离 `-thinking` 后透传，可用性交由上游判断。
+pub(crate) fn map_model_with(model: &str, live: &LiveModels) -> Option<String> {
+    if let Some(claude) = ClaudeModel::parse(model) {
+        return Some(claude.upstream_id());
+    }
 
-    if model_lower.contains("sonnet") {
-        if model_lower.contains("5.6") || model_lower.contains("5-6") {
-            // claude-sonnet-5.6：上游 2026-12-25 新增实验预览（1M 窗口，Rate 1.3，
-            // Max Output 64K）。必须排在下方 `sonnet-5` 兜底之前：否则 5.6 会被
-            // 降级成 claude-sonnet-5，而该模型对 <thinking_mode> 文本标签协议
-            // 不产出思考（表现为"识别到思考强度但不思考"）。
-            Some("claude-sonnet-5.6".to_string())
-        } else if model_lower.contains("5.5") || model_lower.contains("5-5") {
-            // claude-sonnet-5.5：5.5 代际，Max Output 64K（档位沿用 5 代）
-            Some("claude-sonnet-5.5".to_string())
-        } else if model_lower.contains("4-6") || model_lower.contains("4.6") {
-            Some("claude-sonnet-4.6".to_string())
-        } else if model_lower.contains("sonnet-5") || model_lower.contains("sonnet.5") {
-            Some("claude-sonnet-5".to_string())
-        } else if model_lower.contains("4-5") || model_lower.contains("4.5") {
-            Some("claude-sonnet-4.5".to_string())
-        } else if model_lower.contains("sonnet-4") || model_lower.contains("sonnet.4") {
-            // claude-sonnet-4 / claude-sonnet-4-20250514 等，精确匹配 sonnet-4 前缀
-            Some("claude-sonnet-4".to_string())
-        } else {
-            Some("claude-sonnet-4.5".to_string())
-        }
-    } else if model_lower.contains("fable") {
-        Some("claude-fable-5".to_string())
-    } else if model_lower.contains("opus") {
-        if model_lower.contains("5.5") || model_lower.contains("5-5") {
-            // claude-opus-5.5：5.5 代际，Max Input 1M / Max Output 128K（档位沿用 5 代）
-            Some("claude-opus-5.5".to_string())
-        } else if model_lower.contains("opus-5")
-            || model_lower.contains("opus.5")
-            || model_lower.contains("opus 5")
-        {
-            // claude-opus-5: Max Input 1M, Max Output 128K, Rate 2.2 Credit（与 4.7/4.8 同档）
-            Some("claude-opus-5".to_string())
-        } else if model_lower.contains("4-5") || model_lower.contains("4.5") {
-            Some("claude-opus-4.5".to_string())
-        } else if model_lower.contains("4-8") || model_lower.contains("4.8") {
-            Some("claude-opus-4.8".to_string())
-        } else if model_lower.contains("4-7") || model_lower.contains("4.7") {
-            Some("claude-opus-4.7".to_string())
-        } else {
-            Some("claude-opus-4.6".to_string())
-        }
-    } else if model_lower.contains("haiku") {
-        if is_haiku_55(&model_lower) {
-            // claude-haiku-5.5：5.5 代际，Max Input 1M / Max Output 128K
-            Some("claude-haiku-5.5".to_string())
-        } else {
-            Some("claude-haiku-4.5".to_string())
-        }
-    } else if model_lower == "auto" {
-        Some("auto".to_string())
-    } else if model_lower.contains("deepseek") {
-        Some("deepseek-3.2".to_string())
-    } else if model_lower.contains("glm") {
-        Some("glm-5".to_string())
-    } else if model_lower.contains("minimax") {
-        if model_lower.contains("2.5") || model_lower.contains("2-5") {
-            Some("minimax-m2.5".to_string())
-        } else {
-            Some("minimax-m2.1".to_string())
-        }
-    } else if model_lower.contains("qwen") {
-        Some("qwen3-coder-next".to_string())
-    } else if model_lower.contains("kimi") {
-        // kimi-k3（上游 2026-10-16 新增）；-thinking 后缀与别名同样归一到该 ID
-        Some("kimi-k3".to_string())
-    } else if model_lower.contains("gpt") {
-        if model_lower.contains("terra") {
-            Some("gpt-5.6-terra".to_string())
-        } else if model_lower.contains("luna") {
-            Some("gpt-5.6-luna".to_string())
-        } else if model_lower.contains("sol")
-            || model_lower.contains("5.6")
-            || model_lower.contains("5-6")
-        {
-            // 未指定具体变体（sol/terra/luna）时默认落到旗舰档 sol
-            Some("gpt-5.6-sol".to_string())
-        } else {
-            // gpt-* 未命中已知变体：走开放透传兜底
-            passthrough_model(model)
-        }
+    let model_lower = model.to_lowercase();
+    if model_lower == "auto" {
+        return Some("auto".to_string());
+    }
+    if model_lower.contains("gpt") {
+        return map_gpt(model, &model_lower);
+    }
+    map_by_live_models(model, live).or_else(|| passthrough_model(model))
+}
+
+fn map_gpt(model: &str, model_lower: &str) -> Option<String> {
+    if model_lower.contains("terra") {
+        Some("gpt-5.6-terra".to_string())
+    } else if model_lower.contains("luna") {
+        Some("gpt-5.6-luna".to_string())
+    } else if model_lower.contains("sol")
+        || model_lower.contains("5.6")
+        || model_lower.contains("5-6")
+    {
+        // 未指定具体变体（sol/terra/luna）时默认落到旗舰档 sol
+        Some("gpt-5.6-sol".to_string())
     } else {
-        // 未命中任何内置关键词规则：开放透传，可用性交由上游判断
+        // gpt-* 未命中已知变体：走开放透传兜底
         passthrough_model(model)
     }
+}
+
+/// 按上游模型目录解析非 Claude、非 gpt 的模型名
+///
+/// 例：目录有 `glm-5`、`kimi-k3` 时，`glm-4.6` → `glm-5`，`Kimi K3` → `kimi-k3`。
+/// 目录里没有该家族（或目录还没发布）时返回 `None`。
+fn map_by_live_models(model: &str, live: &LiveModels) -> Option<String> {
+    let lowered = model.to_lowercase().replace("-thinking", "");
+    let normalized = lowered.trim().replace(' ', "-");
+    if let Some(id) = live.find_exact(&normalized) {
+        return Some(id.to_string());
+    }
+
+    let family = normalized
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(leading_alpha_run)
+        .find(|run| !FAMILIES_RESOLVED_ELSEWHERE.contains(run) && live.has_family(run))?;
+    live.newest_in_family(family).map(str::to_string)
 }
 
 /// 开放透传兜底：对未命中内置规则的模型 ID 剥离 `-thinking` 后原样透传；
