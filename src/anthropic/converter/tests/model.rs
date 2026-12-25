@@ -194,6 +194,27 @@ fn test_map_model_5_5_aliases() {
 }
 
 #[test]
+fn test_map_model_sonnet_5_6() {
+    // 上游 2026-12-25 新增 claude-sonnet-5.6。回归：此前无 5.6 分支，被 `sonnet-5`
+    // 兜底降级为 claude-sonnet-5，该模型对 <thinking_mode> 文本标签协议不产出思考。
+    assert_eq!(map_model("claude-sonnet-5.6").unwrap(), "claude-sonnet-5.6");
+    assert_eq!(map_model("claude-sonnet-5-6").unwrap(), "claude-sonnet-5.6");
+    assert_eq!(
+        map_model("claude-sonnet-5.6-thinking").unwrap(),
+        "claude-sonnet-5.6"
+    );
+    assert_eq!(
+        map_model("claude-sonnet-5.6-20260301").unwrap(),
+        "claude-sonnet-5.6"
+    );
+    assert_eq!(map_model("Claude Sonnet 5.6").unwrap(), "claude-sonnet-5.6");
+
+    // 回归：sonnet-5 / 5.5 不被 5.6 分支误命中
+    assert_eq!(map_model("claude-sonnet-5").unwrap(), "claude-sonnet-5");
+    assert_eq!(map_model("claude-sonnet-5.5").unwrap(), "claude-sonnet-5.5");
+}
+
+#[test]
 fn test_map_model_thinking_suffix_opus_4_5() {
     // thinking 后缀不应影响 opus 4.5 模型映射
     let result = map_model("claude-opus-4-5-20251101-thinking");

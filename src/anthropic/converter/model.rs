@@ -18,6 +18,7 @@ pub(crate) fn is_haiku_55(model_lower: &str) -> bool {
 /// 模型映射：将 Anthropic 模型名映射到 Kiro 模型 ID
 ///
 /// 按照用户要求：
+/// - sonnet 5.6/5-6 → claude-sonnet-5.6
 /// - sonnet 5.5/5-5 → claude-sonnet-5.5
 /// - sonnet 4.6/4-6 → claude-sonnet-4.6
 /// - 其他 sonnet → claude-sonnet-4.5
@@ -31,7 +32,13 @@ pub fn map_model(model: &str) -> Option<String> {
     let model_lower = model.to_lowercase();
 
     if model_lower.contains("sonnet") {
-        if model_lower.contains("5.5") || model_lower.contains("5-5") {
+        if model_lower.contains("5.6") || model_lower.contains("5-6") {
+            // claude-sonnet-5.6：上游 2026-12-25 新增实验预览（1M 窗口，Rate 1.3，
+            // Max Output 64K）。必须排在下方 `sonnet-5` 兜底之前：否则 5.6 会被
+            // 降级成 claude-sonnet-5，而该模型对 <thinking_mode> 文本标签协议
+            // 不产出思考（表现为"识别到思考强度但不思考"）。
+            Some("claude-sonnet-5.6".to_string())
+        } else if model_lower.contains("5.5") || model_lower.contains("5-5") {
             // claude-sonnet-5.5：5.5 代际，Max Output 64K（档位沿用 5 代）
             Some("claude-sonnet-5.5".to_string())
         } else if model_lower.contains("4-6") || model_lower.contains("4.6") {
