@@ -54,10 +54,6 @@ type ProcConfig struct {
 	Workdir string
 	// Agent selects the custom agent profile (--agent).
 	Agent string
-	// AllowedTools lists the client tool names registered for this profile.
-	// Permission requests for their exact mcp_local_<tool> names receive a
-	// single-use allow_once approval; all other tool requests are denied.
-	AllowedTools []string
 	// CloudCodeEndpoint, when set, points agy at a loopback Cloud Code proxy.
 	CloudCodeEndpoint string
 	// Env is appended to the minimal environment (HOME, PATH, LANG).
@@ -80,8 +76,12 @@ type HTTPHeader struct {
 
 // SessionSpec carries what every session/new, resume, and load needs.
 type SessionSpec struct {
-	Cwd          string
-	MCPServers   []MCPServer
+	Cwd        string
+	MCPServers []MCPServer
+	// AllowedTools lists the client tool names registered on this session's
+	// bridge binding. Permission requests for their exact mcp_local_<tool>
+	// names receive a single-use allow_once approval; everything else is denied.
+	AllowedTools []string
 	SystemAppend string
 }
 
@@ -126,12 +126,8 @@ func MediaBlock(data, mimeType string) ContentBlock {
 }
 
 // Proc is one running `agy acp --process-per-session` front process; each
-// session runs in its own worker process.
-//
-// Sessions must not share a process: agy serves every session's bridge MCP
-// tools from the first such server registered in the process
-// (its tool list and its calls, verified on 1.5.3), so a second session
-// would call the first session's tools.
+// session runs in its own worker process with an isolated bridge MCP server
+// binding (verified on agy 1.5.32).
 type Proc struct {
 	cfg   ProcConfig
 	log   *slog.Logger
@@ -139,19 +135,19 @@ type Proc struct {
 	stdin io.WriteCloser
 	rpc   *rpcConn
 
-	canResume    bool
-	version      string
-	started      time.Time
-	allowedTools map[string]bool
+	canResume bool
+	version   string
+	started   time.Time
 
 	done    chan struct{}
 	exitErr error
 	stderr  tailBuffer
 
-	mu         sync.Mutex
-	listeners  map[string]func(json.RawMessage)
-	suppressed map[string]bool
-	live       map[string]bool
+	mu           sync.Mutex
+	listeners    map[string]func(json.RawMessage)
+	suppressed   map[string]bool
+	live         map[string]bool
+	allowedTools map[string]map[string]bool // sessionId → model tool name → allowed
 	// reopening counts the session/resume and session/load requests in
 	// flight per session id, abandoned ones included until agy resolves
 	// them.
@@ -204,22 +200,16 @@ func StartProc(ctx context.Context, cfg ProcConfig) (*Proc, error) {
 	if err != nil {
 		return nil, fmt.Errorf("agy stdout: %w", err)
 	}
-	allowed := make(map[string]bool, len(cfg.AllowedTools))
-	for _, name := range cfg.AllowedTools {
-		if name != "" {
-			allowed[ModelToolName(name)] = true
-		}
-	}
 	p := &Proc{
 		cfg:          cfg,
 		log:          log.With("agent", cfg.Agent),
 		cmd:          cmd,
 		stdin:        stdin,
-		allowedTools: allowed,
 		done:         make(chan struct{}),
 		listeners:    map[string]func(json.RawMessage){},
 		suppressed:   map[string]bool{},
 		live:         map[string]bool{},
+		allowedTools: map[string]map[string]bool{},
 		reopening:    map[string]int{},
 	}
 	p.stderr.limit = stderrTailBytes
@@ -358,6 +348,7 @@ func (p *Proc) killWorker(sessionID string) bool {
 	}
 	p.mu.Lock()
 	delete(p.live, sessionID)
+	delete(p.allowedTools, sessionID)
 	p.lastActive = time.Now()
 	p.mu.Unlock()
 	_ = syscall.Kill(workerPID, syscall.SIGTERM)
@@ -392,7 +383,7 @@ func (p *Proc) NewSession(ctx context.Context, spec SessionSpec) (string, []Mode
 	if result.SessionID == "" {
 		return "", nil, errors.New("session/new returned no sessionId")
 	}
-	p.markLive(result.SessionID)
+	p.markLive(result.SessionID, spec.AllowedTools)
 	return result.SessionID, result.Models.AvailableModels, nil
 }
 
@@ -412,11 +403,11 @@ func (p *Proc) ReopenSession(ctx context.Context, sessionID string, spec Session
 	defer cancel()
 	params := sessionParams(sessionID, spec)
 	if p.canResume {
-		return p.reopen(ctx, "session/resume", sessionID, params)
+		return p.reopen(ctx, "session/resume", sessionID, params, spec.AllowedTools)
 	}
 	p.setSuppressed(sessionID, true)
 	defer p.setSuppressed(sessionID, false)
-	return p.reopen(ctx, "session/load", sessionID, params)
+	return p.reopen(ctx, "session/load", sessionID, params, spec.AllowedTools)
 }
 
 // reopen sends a session/resume or session/load and marks the session live
@@ -424,7 +415,7 @@ func (p *Proc) ReopenSession(ctx context.Context, sessionID string, spec Session
 //
 // If ctx ends first, agy may still open the session, and nobody is left to
 // use or close it; closeAbandonedReopen then closes it.
-func (p *Proc) reopen(ctx context.Context, method, sessionID string, params any) error {
+func (p *Proc) reopen(ctx context.Context, method, sessionID string, params any, allowedTools []string) error {
 	p.mu.Lock()
 	p.reopening[sessionID]++
 	p.mu.Unlock()
@@ -435,7 +426,7 @@ func (p *Proc) reopen(ctx context.Context, method, sessionID string, params any)
 		return err // closeAbandonedReopen ends the count
 	}
 	if err == nil {
-		p.markLive(sessionID)
+		p.markLive(sessionID, allowedTools)
 	}
 	p.endReopen(sessionID)
 	return err
@@ -494,7 +485,10 @@ func sessionParams(sessionID string, spec SessionSpec) map[string]any {
 	if sessionID != "" {
 		params["sessionId"] = sessionID
 	}
-	antigravity := map[string]any{"eagerMcpServers": []string{BridgeServer}}
+	antigravity := map[string]any{
+		"eagerMcpServers":    []string{BridgeServer},
+		"forceAllToolsEager": true,
+	}
 	if spec.SystemAppend != "" {
 		antigravity["systemPrompt"] = map[string]string{"append": spec.SystemAppend}
 	}
@@ -573,9 +567,20 @@ func (p *Proc) subscribe(sessionID string, fn func(json.RawMessage)) func() {
 	}
 }
 
-func (p *Proc) markLive(sessionID string) {
+func (p *Proc) markLive(sessionID string, allowedTools []string) {
+	allowed := make(map[string]bool, len(allowedTools))
+	for _, name := range allowedTools {
+		if name != "" {
+			allowed[ModelToolName(name)] = true
+		}
+	}
 	p.mu.Lock()
 	p.live[sessionID] = true
+	if len(allowed) > 0 {
+		p.allowedTools[sessionID] = allowed
+	} else {
+		delete(p.allowedTools, sessionID)
+	}
 	p.lastActive = time.Now()
 	p.mu.Unlock()
 }
@@ -640,21 +645,26 @@ type permissionOption struct {
 const permissionAllowOnce = "allow_once"
 
 // onServerRequest answers agy's requests. Registered bridge client tools
-// (mcp_local_<tool>) get a single-use allow_once approval; everything else
-// (native tools, built-in resource/task helpers, unregistered tools) is denied
-// so a model cannot act on this server.
+// (mcp_local_<tool>) for the requesting session get a single-use allow_once
+// approval; everything else (native tools, built-in resource/task helpers,
+// tools belonging to other sessions, unregistered tools) is denied so a model
+// cannot act on this server.
 func (p *Proc) onServerRequest(method string, params json.RawMessage) (any, error) {
 	if method != "session/request_permission" {
 		return nil, fmt.Errorf("client capability not enabled: %s", method)
 	}
 	var req struct {
-		ToolCall struct {
+		SessionID string `json:"sessionId"`
+		ToolCall  struct {
 			Name string `json:"name"`
 		} `json:"toolCall"`
 		Options []permissionOption `json:"options"`
 	}
 	_ = json.Unmarshal(params, &req)
-	if p.allowedTools[req.ToolCall.Name] {
+	p.mu.Lock()
+	allowed := req.SessionID != "" && p.allowedTools[req.SessionID][req.ToolCall.Name]
+	p.mu.Unlock()
+	if allowed {
 		for _, option := range req.Options {
 			if option.Kind == permissionAllowOnce {
 				return map[string]any{"outcome": map[string]string{"outcome": "selected", "optionId": option.OptionID}}, nil
@@ -663,7 +673,7 @@ func (p *Proc) onServerRequest(method string, params json.RawMessage) (any, erro
 	}
 	for _, option := range req.Options {
 		if strings.HasPrefix(option.Kind, "reject") {
-			p.log.Warn("denied agy permission request", "tool", req.ToolCall.Name, "option", option.OptionID)
+			p.log.Warn("denied agy permission request", "session", req.SessionID, "tool", req.ToolCall.Name, "option", option.OptionID)
 			return map[string]any{"outcome": map[string]string{"outcome": "selected", "optionId": option.OptionID}}, nil
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"agyrelay/internal/agy"
@@ -99,7 +100,10 @@ func hashString(s string) string {
 // toolsKey identifies the tool set and profile contract; descriptions and
 // schemas may drift without invalidating an existing session.
 func toolsKey(tools []conv.ToolSpec) string {
-	return hashString(profileFor(tools).Content)
+	names := allowedToolNames(tools)
+	slices.Sort(names)
+	names = slices.Compact(names)
+	return hashString(profileFor(tools).Content + "\x00" + strings.Join(names, "\x00"))
 }
 
 // --- prompt rendering ---------------------------------------------------------

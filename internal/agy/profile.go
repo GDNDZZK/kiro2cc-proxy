@@ -7,21 +7,21 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 )
 
 // Custom agent profile: replaces agy's whole system prompt and removes its
-// native tools. Facts verified live against agy 1.5.x:
+// native tools. Facts verified live against agy 1.5.32:
 //
 //   - agy acp only appends to its system prompt over ACP
 //     (_meta.antigravity.systemPrompt.append); `--agent NAME` selects
 //     <gemini-dir>/config/agents/NAME.md for the whole process;
 //   - excludeDefaultComponents drops agy's prompt sections and its file,
 //     shell, subagent, and scheduling tools;
-//   - under a custom agent ACP-provided MCP tools become lazy, permission-
-//     gated call_mcp_tool calls unless an mcpServers entry with the same
-//     server name marks each tool eager (no wildcard);
+//   - _meta.antigravity.forceAllToolsEager=true eagerly exposes every tool on
+//     each session's MCP server without listing individual tools in the profile,
+//     and agy 1.5.32 isolates same-named HTTP MCP servers per session within one
+//     front process;
 //   - only Markdown agents and the list form of mcpServers are loaded.
 
 // BridgeServer is the MCP server name client tools are served under; agy
@@ -47,41 +47,29 @@ const (
 	profilePromptNoTools   = "\n- No external tools are available in this session; answer directly in text."
 )
 
-// Profile is an agent profile for one client tool set.
+// Profile is one of the two static agent profiles (with or without client tools).
 type Profile struct {
 	Name    string
 	Content string
-	// Tools lists the normalized client tool names registered for this profile.
-	Tools []string
 }
 
-// NewProfile renders the profile for the given eager tool names. The name
-// hashes the content, so different tool sets never overwrite each other.
-func NewProfile(toolNames []string) Profile {
-	tools := slices.Clone(toolNames)
-	slices.Sort(tools)
-	tools = slices.Compact(tools)
-	digest := sha256.Sum256([]byte(profileMarkdown("", tools)))
+// NewProfile renders the static agent profile for tool-enabled or text-only
+// sessions. The name hashes the content so prompt changes never collide with
+// older files on disk.
+func NewProfile(withTools bool) Profile {
+	digest := sha256.Sum256([]byte(profileMarkdown("", withTools)))
 	name := profilePrefix + hex.EncodeToString(digest[:])[:12]
-	return Profile{Name: name, Content: profileMarkdown(name, tools), Tools: tools}
+	return Profile{Name: name, Content: profileMarkdown(name, withTools)}
 }
 
-func profileMarkdown(name string, tools []string) string {
+func profileMarkdown(name string, withTools bool) string {
 	var b strings.Builder
 	b.WriteString("---\n")
 	fmt.Fprintf(&b, "name: %s\n", yamlString(name))
 	fmt.Fprintf(&b, "description: %s\n", yamlString(profileDescription))
-	b.WriteString("hidden: true\nexcludeDefaultComponents: true\nmcpServers:\n")
-	fmt.Fprintf(&b, "  - name: %s\n", BridgeServer)
-	if len(tools) > 0 {
-		b.WriteString("    tools:\n")
-		for _, tool := range tools {
-			fmt.Fprintf(&b, "      %s:\n        eager: true\n", yamlString(tool))
-		}
-	}
-	b.WriteString("---\n")
+	b.WriteString("hidden: true\nexcludeDefaultComponents: true\n---\n")
 	b.WriteString(profilePromptBase)
-	if len(tools) > 0 {
+	if withTools {
 		b.WriteString(profilePromptWithTools)
 	} else {
 		b.WriteString(profilePromptNoTools)

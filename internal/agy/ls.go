@@ -128,7 +128,11 @@ func (p *Proc) Rewind(ctx context.Context, sessionID string, keep int, spec Sess
 	}
 	ctx, cancel := context.WithTimeout(ctx, sessionOpTimeout)
 	defer cancel()
-	return p.call(ctx, "session/resume", sessionParams(sessionID, spec), nil)
+	if err := p.call(ctx, "session/resume", sessionParams(sessionID, spec), nil); err != nil {
+		return err
+	}
+	p.markLive(sessionID, spec.AllowedTools)
+	return nil
 }
 
 func (p *Proc) lsCall(ctx context.Context, sessionID, method string, params, out any) error {

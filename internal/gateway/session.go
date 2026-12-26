@@ -991,6 +991,7 @@ func sessionSpec(account *pool.Account, binding *bridge.Binding, r *run) agy.Ses
 			URL:     binding.URL(),
 			Headers: []agy.HTTPHeader{{Name: bridge.TokenHeader, Value: binding.Token()}},
 		}},
+		AllowedTools: allowedToolNames(r.req.Tools),
 		SystemAppend: appendedPrompt(r.t.system),
 	}
 }

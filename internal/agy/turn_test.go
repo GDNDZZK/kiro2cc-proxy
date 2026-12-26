@@ -507,20 +507,24 @@ func TestStartProcAndLoginDisableAutoUpdateAndTelemetry(t *testing.T) {
 
 func TestOnServerRequestPermission(t *testing.T) {
 	p := &Proc{
-		log:          slog.New(slog.DiscardHandler),
-		allowedTools: map[string]bool{ModelToolName("echo"): true},
+		log: slog.New(slog.DiscardHandler),
+		allowedTools: map[string]map[string]bool{
+			"sess-a": {ModelToolName("echo"): true},
+		},
 	}
 
 	cases := []struct {
 		name       string
+		sessionID  string
 		tool       string
 		options    []permissionOption
 		wantOption string
 		wantStatus string
 	}{
 		{
-			name: "registered_bridge_tool_gets_allow_once",
-			tool: "mcp_local_echo",
+			name:      "registered_bridge_tool_gets_allow_once",
+			sessionID: "sess-a",
+			tool:      "mcp_local_echo",
 			options: []permissionOption{
 				{OptionID: "allow-conv", Kind: "allow_conversation"},
 				{OptionID: "allow-1", Kind: "allow_once"},
@@ -530,8 +534,31 @@ func TestOnServerRequestPermission(t *testing.T) {
 			wantStatus: "selected",
 		},
 		{
-			name: "registered_bridge_tool_refuses_persistent_only_allow",
-			tool: "mcp_local_echo",
+			name:      "other_session_cannot_use_sess_a_tool",
+			sessionID: "sess-b",
+			tool:      "mcp_local_echo",
+			options: []permissionOption{
+				{OptionID: "allow-1", Kind: "allow_once"},
+				{OptionID: "deny-1", Kind: "reject_once"},
+			},
+			wantOption: "deny-1",
+			wantStatus: "selected",
+		},
+		{
+			name:      "missing_session_id_denied",
+			sessionID: "",
+			tool:      "mcp_local_echo",
+			options: []permissionOption{
+				{OptionID: "allow-1", Kind: "allow_once"},
+				{OptionID: "deny-1", Kind: "reject_once"},
+			},
+			wantOption: "deny-1",
+			wantStatus: "selected",
+		},
+		{
+			name:      "registered_bridge_tool_refuses_persistent_only_allow",
+			sessionID: "sess-a",
+			tool:      "mcp_local_echo",
 			options: []permissionOption{
 				{OptionID: "allow-conv", Kind: "allow_conversation"},
 				{OptionID: "deny-1", Kind: "reject_once"},
@@ -540,8 +567,9 @@ func TestOnServerRequestPermission(t *testing.T) {
 			wantStatus: "selected",
 		},
 		{
-			name: "unregistered_mcp_local_tool_denied",
-			tool: "mcp_local_other",
+			name:      "unregistered_mcp_local_tool_denied",
+			sessionID: "sess-a",
+			tool:      "mcp_local_other",
 			options: []permissionOption{
 				{OptionID: "allow-1", Kind: "allow_once"},
 				{OptionID: "deny-1", Kind: "reject_once"},
@@ -550,8 +578,9 @@ func TestOnServerRequestPermission(t *testing.T) {
 			wantStatus: "selected",
 		},
 		{
-			name: "native_tool_denied",
-			tool: "run_command",
+			name:      "native_tool_denied",
+			sessionID: "sess-a",
+			tool:      "run_command",
 			options: []permissionOption{
 				{OptionID: "allow-1", Kind: "allow_once"},
 				{OptionID: "deny-1", Kind: "reject_once"},
@@ -560,8 +589,9 @@ func TestOnServerRequestPermission(t *testing.T) {
 			wantStatus: "selected",
 		},
 		{
-			name: "builtin_manage_task_denied",
-			tool: "manage_task",
+			name:      "builtin_manage_task_denied",
+			sessionID: "sess-a",
+			tool:      "manage_task",
 			options: []permissionOption{
 				{OptionID: "allow-1", Kind: "allow_once"},
 				{OptionID: "deny-1", Kind: "reject_once"},
@@ -570,8 +600,9 @@ func TestOnServerRequestPermission(t *testing.T) {
 			wantStatus: "selected",
 		},
 		{
-			name: "no_reject_option_cancels",
-			tool: "read_file",
+			name:      "no_reject_option_cancels",
+			sessionID: "sess-a",
+			tool:      "read_file",
 			options: []permissionOption{
 				{OptionID: "allow-1", Kind: "allow_once"},
 			},
@@ -582,8 +613,9 @@ func TestOnServerRequestPermission(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			params, err := json.Marshal(map[string]any{
-				"toolCall": map[string]any{"name": tc.tool},
-				"options":  tc.options,
+				"sessionId": tc.sessionID,
+				"toolCall":  map[string]any{"name": tc.tool},
+				"options":   tc.options,
 			})
 			if err != nil {
 				t.Fatal(err)

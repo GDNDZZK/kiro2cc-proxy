@@ -40,16 +40,22 @@ func bridgeTools(tools []conv.ToolSpec) []bridge.Tool {
 // probes use its process.
 func IdleProfile() agy.Profile { return profileFor(nil) }
 
-// profileFor is the agent profile whose eager tool list matches tools.
+// profileFor returns the static agent profile matching whether the request
+// provides client tools.
 func profileFor(tools []conv.ToolSpec) agy.Profile {
-	var names []string
+	return agy.NewProfile(len(tools) > 0)
+}
+
+// allowedToolNames lists every tool name exposed on the session's bridge.
+func allowedToolNames(tools []conv.ToolSpec) []string {
+	if len(tools) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(tools)+1)
 	for _, tool := range tools {
 		names = append(names, tool.Name)
 	}
-	if len(tools) > 0 {
-		names = append(names, parallelToolName)
-	}
-	return agy.NewProfile(names)
+	return append(names, parallelToolName)
 }
 
 // normalizeSchema makes a client schema acceptable to agy's model

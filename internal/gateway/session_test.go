@@ -44,9 +44,19 @@ func TestUpstreamPromptsAreDesensitized(t *testing.T) {
 	}
 
 	withTools := profileFor([]conv.ToolSpec{{Name: "alpha_tool"}, {Name: "beta_tool"}})
+	otherTools := profileFor([]conv.ToolSpec{{Name: "gamma_tool"}})
+	if withTools.Name != otherTools.Name || withTools.Content != otherTools.Content {
+		t.Fatalf("different tool sets should share one static profile: %q vs %q", withTools.Name, otherTools.Name)
+	}
+	if withTools.Name == IdleProfile().Name {
+		t.Fatalf("tool profile and idle profile should differ: both %q", withTools.Name)
+	}
 	fm, body := splitBody(withTools.Content)
-	if !strings.Contains(fm, "  - name: local\n") {
-		t.Errorf("profile frontmatter missing local server:\n%s", fm)
+	if !strings.Contains(fm, "excludeDefaultComponents: true\n") {
+		t.Errorf("profile frontmatter missing excludeDefaultComponents:\n%s", fm)
+	}
+	if strings.Contains(fm, "mcpServers:") {
+		t.Errorf("profile frontmatter must omit mcpServers so _meta.antigravity.forceAllToolsEager applies:\n%s", fm)
 	}
 	for _, want := range []string{"<history>", "manage_task", "list_resources", "read_resource", "<ADDITIONAL_METADATA>", "parallel"} {
 		if !strings.Contains(body, want) {

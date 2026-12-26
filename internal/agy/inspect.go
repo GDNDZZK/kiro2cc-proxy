@@ -154,6 +154,7 @@ func (p *Proc) CloseSession(ctx context.Context, sessionID string) error {
 	err := p.call(ctx, "session/close", map[string]string{"sessionId": sessionID}, nil)
 	p.mu.Lock()
 	delete(p.live, sessionID)
+	delete(p.allowedTools, sessionID)
 	p.lastActive = time.Now()
 	p.mu.Unlock()
 	return err
