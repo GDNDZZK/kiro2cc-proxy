@@ -432,7 +432,27 @@ func New(ctx context.Context, cfg Config) (*Control, error) {
 		} else {
 			account.SetPaused(a.Paused)
 		}
-		account.SetRouting(a.Priority, a.Dedicated, a.Models)
+		models := a.Models
+		if len(models) > 0 {
+			filtered := make([]string, 0, len(models))
+			for _, m := range models {
+				if !conv.IsExcludedModel(m) {
+					filtered = append(filtered, m)
+				}
+			}
+			switch {
+			case len(filtered) == len(models):
+			case len(filtered) > 0:
+				if err := cfg.Store.SetAccountRouting(ctx, a.ID, a.Priority, a.Dedicated, filtered); err != nil {
+					return nil, err
+				}
+				models = filtered
+			default:
+				cfg.Log.Warn("account routing allows only excluded models; keeping list to avoid widening to all models",
+					"account", a.Name, "models", models)
+			}
+		}
+		account.SetRouting(a.Priority, a.Dedicated, models)
 		samples, err := cfg.Store.LatestQuotaSamples(ctx, a.ID)
 		if err != nil {
 			return nil, err

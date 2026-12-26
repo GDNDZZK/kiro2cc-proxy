@@ -5068,11 +5068,24 @@ func TestDistinctToolsetsShareOneFrontProcess(t *testing.T) {
 	toolA := conv.ToolSpec{Name: "alpha", Parameters: json.RawMessage(`{"type":"object"}`)}
 	toolB := conv.ToolSpec{Name: "beta", Parameters: json.RawMessage(`{"type":"object"}`)}
 
-	resA1 := h.complete(ctx, "alice", conv.Request{Model: model, Messages: []conv.Message{user(`@tool alpha {"v":1}`)}, Tools: []conv.ToolSpec{toolA}})
+	var (
+		resA1, resB1 result
+		wg           sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		resA1 = h.complete(ctx, "alice", conv.Request{Model: model, Messages: []conv.Message{user(`@tool alpha {"v":1}`)}, Tools: []conv.ToolSpec{toolA}})
+	}()
+	go func() {
+		defer wg.Done()
+		resB1 = h.complete(ctx, "bob", conv.Request{Model: model, Messages: []conv.Message{user(`@tool beta {"v":2}`)}, Tools: []conv.ToolSpec{toolB}})
+	}()
+	wg.Wait()
+
 	if resA1.err != nil || len(resA1.calls) != 1 || resA1.calls[0].Name != "alpha" {
 		t.Fatalf("resA1 = %+v", resA1)
 	}
-	resB1 := h.complete(ctx, "bob", conv.Request{Model: model, Messages: []conv.Message{user(`@tool beta {"v":2}`)}, Tools: []conv.ToolSpec{toolB}})
 	if resB1.err != nil || len(resB1.calls) != 1 || resB1.calls[0].Name != "beta" {
 		t.Fatalf("resB1 = %+v", resB1)
 	}
@@ -5081,28 +5094,37 @@ func TestDistinctToolsetsShareOneFrontProcess(t *testing.T) {
 		t.Fatalf("distinct toolsets spawned %d front procs, want 1", len(procs))
 	}
 
-	resA2 := h.complete(ctx, "alice", conv.Request{
-		Model: model,
-		Tools: []conv.ToolSpec{toolA},
-		Messages: []conv.Message{
-			user(`@tool alpha {"v":1}`),
-			{Role: conv.RoleAssistant, ToolCalls: resA1.calls, Anchors: []string{resA1.anchor}},
-			{Role: conv.RoleTool, ToolCallID: resA1.calls[0].ID, ToolName: "alpha", Text: "alpha-ok"},
-		},
-	})
+	var resA2, resB2 result
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		resA2 = h.complete(ctx, "alice", conv.Request{
+			Model: model,
+			Tools: []conv.ToolSpec{toolA},
+			Messages: []conv.Message{
+				user(`@tool alpha {"v":1}`),
+				{Role: conv.RoleAssistant, ToolCalls: resA1.calls, Anchors: []string{resA1.anchor}},
+				{Role: conv.RoleTool, ToolCallID: resA1.calls[0].ID, ToolName: "alpha", Text: "alpha-ok"},
+			},
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		resB2 = h.complete(ctx, "bob", conv.Request{
+			Model: model,
+			Tools: []conv.ToolSpec{toolB},
+			Messages: []conv.Message{
+				user(`@tool beta {"v":2}`),
+				{Role: conv.RoleAssistant, ToolCalls: resB1.calls, Anchors: []string{resB1.anchor}},
+				{Role: conv.RoleTool, ToolCallID: resB1.calls[0].ID, ToolName: "beta", Text: "beta-ok"},
+			},
+		})
+	}()
+	wg.Wait()
+
 	if resA2.err != nil || resA2.text != "tool said: alpha-ok" {
 		t.Fatalf("resA2 = %+v", resA2)
 	}
-
-	resB2 := h.complete(ctx, "bob", conv.Request{
-		Model: model,
-		Tools: []conv.ToolSpec{toolB},
-		Messages: []conv.Message{
-			user(`@tool beta {"v":2}`),
-			{Role: conv.RoleAssistant, ToolCalls: resB1.calls, Anchors: []string{resB1.anchor}},
-			{Role: conv.RoleTool, ToolCallID: resB1.calls[0].ID, ToolName: "beta", Text: "beta-ok"},
-		},
-	})
 	if resB2.err != nil || resB2.text != "tool said: beta-ok" {
 		t.Fatalf("resB2 = %+v", resB2)
 	}

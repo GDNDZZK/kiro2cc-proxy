@@ -609,3 +609,58 @@ func TestSetAccountRoutingRejectsExcludedModels(t *testing.T) {
 		t.Fatalf("SetAccountRouting(orchestrator) err = %v, want *InputError", err)
 	}
 }
+
+func TestStartupSanitizesPersistedExcludedModels(t *testing.T) {
+	e := newWarmupEnv(t)
+	ctx := context.Background()
+	mixed, err := e.ctl.AddAccount(ctx, "mixed", []string{agytest.EnvRun + "=1"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	onlyExcluded, err := e.ctl.AddAccount(ctx, "only-excluded", []string{agytest.EnvRun + "=1"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate pre-upgrade DB rows containing excluded orchestrator models.
+	if err := e.st.SetAccountRouting(ctx, mixed.ID(), 1, false, []string{"gemini-3.8-flash", "gemini-pro-orchestrator-neon"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SetAccountRouting(ctx, onlyExcluded.ID(), 2, false, []string{"gemini-pro-orchestrator"}); err != nil {
+		t.Fatal(err)
+	}
+
+	p2, err := pool.New(pool.Config{Bin: os.Args[0], TurnsPerAccount: 4, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p2.Close)
+	reloaded, err := New(ctx, Config{
+		Store:       e.st,
+		Pool:        p2,
+		CloudCode:   e.ctl.cfg.CloudCode,
+		Egress:      e.ctl.cfg.Egress,
+		Flags:       e.ctl.cfg.Flags,
+		AccountsDir: e.ctl.cfg.AccountsDir,
+		Settings:    e.ctl.Settings(),
+		Log:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = reloaded
+
+	if got := p2.Account(mixed.ID()).AllowedModels(); len(got) != 1 || got[0] != "gemini-3.8-flash" {
+		t.Fatalf("mixed AllowedModels = %v, want [gemini-3.8-flash]", got)
+	}
+	// An allowlist containing only excluded models must not be widened to empty ("allow all").
+	if p2.Account(onlyExcluded.ID()).AllowsModel("gemini-3.8-flash") {
+		t.Fatal("only-excluded account was unexpectedly widened to allow gemini-3.8-flash")
+	}
+	records, err := e.ctl.AccountRecords(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := records[mixed.ID()].Models; len(got) != 1 || got[0] != "gemini-3.8-flash" {
+		t.Fatalf("persisted mixed Models = %v, want [gemini-3.8-flash]", got)
+	}
+}
