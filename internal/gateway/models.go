@@ -22,6 +22,10 @@ var (
 	// Display names carry the tier: "Gemini 3.8 Flash (High)".
 	tierNameSuffix = regexp.MustCompile(`\s+\((?i:max|xhigh|high|medium|low)\)$`)
 	effortCapable  = []*regexp.Regexp{regexp.MustCompile(`^gemini-`), regexp.MustCompile(`^claude-`), regexp.MustCompile(`^gpt-oss-`)}
+	// Orchestrator entries (e.g. gemini-pro-orchestrator, gemini-pro-orchestrator-neon)
+	// are Antigravity's internal swarm-coordination meta-models; the relay does not
+	// expose orchestrator capabilities and should not serve or route them.
+	excludedModelPattern = regexp.MustCompile(`(^|-)orchestrator($|-)`)
 )
 
 type modelEntry struct {
@@ -398,6 +402,9 @@ func entriesFromACP(models []agy.ModelInfo) []modelEntry {
 	groups := map[string]*group{}
 	var order []string
 	for _, model := range models {
+		if excludedModelPattern.MatchString(model.ModelID) {
+			continue
+		}
 		base, tier := model.ModelID, ""
 		if m := tierPattern.FindStringSubmatch(model.ModelID); m != nil {
 			base, tier = m[1], m[2]

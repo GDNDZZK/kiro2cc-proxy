@@ -115,3 +115,21 @@ func TestToolsKeyIgnoresSchemaDriftAndTracksToolSet(t *testing.T) {
 		t.Fatalf("toolsKey matched empty and non-empty tool sets: %q", toolsKey(a))
 	}
 }
+
+func TestEntriesFromACPExcludesOrchestratorModels(t *testing.T) {
+	entries := entriesFromACP([]agy.ModelInfo{
+		{ModelID: "gemini-4-neon-high", Name: "Gemini Neon (High)"},
+		{ModelID: "gemini-4-neon-low", Name: "Gemini Neon (Low)"},
+		{ModelID: "gemini-pro-orchestrator-neon", Name: "Orchestrator (Neon)"},
+		{ModelID: "gemini-pro-orchestrator", Name: "Orchestrator (Carbon)"},
+		{ModelID: "claude-opus-5-5-high", Name: "Claude Opus 5.5 (High)"},
+	})
+	var ids []string
+	for _, e := range entries {
+		ids = append(ids, e.id)
+	}
+	want := []string{"gemini-4-neon", "claude-opus-5-5"}
+	if strings.Join(ids, ",") != strings.Join(want, ",") {
+		t.Fatalf("entriesFromACP ids = %v, want %v", ids, want)
+	}
+}
