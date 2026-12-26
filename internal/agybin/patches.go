@@ -59,6 +59,8 @@ const (
 	fnRuntimeSelectgo                 = "runtime.selectgo"
 	fnRuntimeConcatstring2            = "runtime.concatstring2"
 	fnRuntimeMorestackNoCtxt          = "runtime.morestack_noctxt"
+	fnACPImageMimeType                = "acp.isImageMimeType"
+	fnACPServerImageMimeType          = "server.isImageMimeType"
 	fnGateKinds                       = "customizations.gateKinds"
 	fnCustomizationDiscoveryOverrides = "config.applyCustomizationDiscoveryOverrides"
 	fnOSWriteFile                     = "os.WriteFile"
@@ -194,6 +196,20 @@ var patches = []patch{
 		name: "file-watcher-closed-channel",
 		sites: []site{
 			{function: fnFileWatcherListen, locate: locateFileWatcherSelect},
+		},
+	},
+	{
+		// Allow non-image inline media and documents (audio/*, video/*,
+		// application/pdf, Office/text files, …) through ACP image content
+		// blocks into agy's inlineData pipeline. agy 1.5.32's embedded
+		// resource/blob handler silently drops text/* and Office MIME types.
+		name: "acp-media-mime",
+		sites: []site{
+			{
+				function: fnACPImageMimeType,
+				aliases:  []string{fnACPServerImageMimeType},
+				locate:   locateReturnTrue,
+			},
 		},
 	},
 	{

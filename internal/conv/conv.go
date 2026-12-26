@@ -5,6 +5,7 @@ package conv
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"slices"
 	"time"
 )
@@ -215,4 +216,15 @@ type ModelInfo struct {
 	Efforts []string
 	// Slugs are the agy model ids it runs as, one per effort tier.
 	Slugs []string
+}
+
+// excludedModelPattern matches Antigravity's internal swarm-coordination
+// orchestrator meta-models (e.g. gemini-pro-orchestrator,
+// gemini-pro-orchestrator-neon) which the relay never serves or routes.
+var excludedModelPattern = regexp.MustCompile(`(^|-)orchestrator($|-)`)
+
+// IsExcludedModel reports whether modelID is an internal upstream model that
+// agyrelay excludes from catalogs and routing.
+func IsExcludedModel(modelID string) bool {
+	return excludedModelPattern.MatchString(modelID)
 }

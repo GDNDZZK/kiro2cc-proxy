@@ -7,7 +7,7 @@
 #   --agy PATH  install agy from PATH: the antigravity executable or the
 #               tarball holding it, instead of downloading it.
 #
-# agyrelay runs pinned agy versions only (now 1.5.3). Every run checks the
+# agyrelay runs pinned agy versions only (now 1.5.32). Every run checks the
 # installed agy against the new build before installing anything. If no agy
 # is installed or the build cannot run it, and --agy is not given, the
 # script asks before downloading the pinned release from GitHub

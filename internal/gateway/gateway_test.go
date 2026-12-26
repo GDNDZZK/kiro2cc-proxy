@@ -313,10 +313,7 @@ type acpRequest struct {
 			Data     string `json:"data"`
 			MimeType string `json:"mimeType"`
 			Resource *struct {
-				URI      string `json:"uri"`
-				MimeType string `json:"mimeType"`
-				Text     string `json:"text"`
-				Blob     string `json:"blob"`
+				Text string `json:"text"`
 			} `json:"resource"`
 		} `json:"prompt"`
 		Meta struct {
@@ -1137,13 +1134,9 @@ func TestFreshPromptCarriesHistoryImages(t *testing.T) {
 
 	var got []string
 	for _, block := range blocks[:len(blocks)-1] {
-		if block.Type == "resource" && block.Resource != nil {
-			got = append(got, block.Type+":"+block.Resource.MimeType+":"+block.Resource.Blob)
-			continue
-		}
 		got = append(got, block.Type+":"+block.MimeType+":"+block.Data)
 	}
-	want := []string{"image:image/png:AAAA", "audio:audio/wav:BBBB", "resource:application/pdf:CCCC"}
+	want := []string{"image:image/png:AAAA", "image:audio/wav:BBBB", "image:application/pdf:CCCC"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("blocks before the text = %v, want %v", got, want)
 	}
@@ -1299,9 +1292,8 @@ func TestMultimodalPromptAndToolResult(t *testing.T) {
 	}
 	blocks := prompts[0].Params.Prompt
 	if len(blocks) != 3 ||
-		blocks[0].Type != "audio" || blocks[0].MimeType != "audio/wav" || blocks[0].Data != "AQIDBA==" ||
-		blocks[1].Type != "resource" || blocks[1].Resource == nil ||
-		blocks[1].Resource.MimeType != "application/pdf" || blocks[1].Resource.Blob != "JVBERi0xLjQK" {
+		blocks[0].Type != "image" || blocks[0].MimeType != "audio/wav" || blocks[0].Data != "AQIDBA==" ||
+		blocks[1].Type != "image" || blocks[1].MimeType != "application/pdf" || blocks[1].Data != "JVBERi0xLjQK" {
 		t.Fatalf("initial prompt blocks = %+v", blocks)
 	}
 }
@@ -5066,4 +5058,52 @@ func TestStartFailuresRecordAccountAndSession(t *testing.T) {
 				rec.Account, rec.AccountName, rec.SessionID, acct0.Name())
 		}
 	})
+}
+
+func TestDistinctToolsetsShareOneFrontProcess(t *testing.T) {
+	h := newHarness(t, 1, nil)
+	ctx := context.Background()
+	model := "gemini-3.8-flash"
+
+	toolA := conv.ToolSpec{Name: "alpha", Parameters: json.RawMessage(`{"type":"object"}`)}
+	toolB := conv.ToolSpec{Name: "beta", Parameters: json.RawMessage(`{"type":"object"}`)}
+
+	resA1 := h.complete(ctx, "alice", conv.Request{Model: model, Messages: []conv.Message{user(`@tool alpha {"v":1}`)}, Tools: []conv.ToolSpec{toolA}})
+	if resA1.err != nil || len(resA1.calls) != 1 || resA1.calls[0].Name != "alpha" {
+		t.Fatalf("resA1 = %+v", resA1)
+	}
+	resB1 := h.complete(ctx, "bob", conv.Request{Model: model, Messages: []conv.Message{user(`@tool beta {"v":2}`)}, Tools: []conv.ToolSpec{toolB}})
+	if resB1.err != nil || len(resB1.calls) != 1 || resB1.calls[0].Name != "beta" {
+		t.Fatalf("resB1 = %+v", resB1)
+	}
+
+	if procs := h.p.Account("acct0").LiveProcs(); len(procs) != 1 {
+		t.Fatalf("distinct toolsets spawned %d front procs, want 1", len(procs))
+	}
+
+	resA2 := h.complete(ctx, "alice", conv.Request{
+		Model: model,
+		Tools: []conv.ToolSpec{toolA},
+		Messages: []conv.Message{
+			user(`@tool alpha {"v":1}`),
+			{Role: conv.RoleAssistant, ToolCalls: resA1.calls, Anchors: []string{resA1.anchor}},
+			{Role: conv.RoleTool, ToolCallID: resA1.calls[0].ID, ToolName: "alpha", Text: "alpha-ok"},
+		},
+	})
+	if resA2.err != nil || resA2.text != "tool said: alpha-ok" {
+		t.Fatalf("resA2 = %+v", resA2)
+	}
+
+	resB2 := h.complete(ctx, "bob", conv.Request{
+		Model: model,
+		Tools: []conv.ToolSpec{toolB},
+		Messages: []conv.Message{
+			user(`@tool beta {"v":2}`),
+			{Role: conv.RoleAssistant, ToolCalls: resB1.calls, Anchors: []string{resB1.anchor}},
+			{Role: conv.RoleTool, ToolCallID: resB1.calls[0].ID, ToolName: "beta", Text: "beta-ok"},
+		},
+	})
+	if resB2.err != nil || resB2.text != "tool said: beta-ok" {
+		t.Fatalf("resB2 = %+v", resB2)
+	}
 }

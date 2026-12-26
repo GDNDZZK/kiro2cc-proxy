@@ -871,6 +871,11 @@ func (c *Control) SetAccountRouting(ctx context.Context, id string, priority int
 		return store.ErrNotFound
 	}
 	models = cleanStrings(models)
+	for _, m := range models {
+		if conv.IsExcludedModel(m) {
+			return &InputError{fmt.Sprintf("model %q cannot be routed", m)}
+		}
+	}
 	if err := c.cfg.Store.SetAccountRouting(ctx, id, priority, dedicated, models); err != nil {
 		return err
 	}
@@ -994,9 +999,20 @@ func (c *Control) AccountModels(account string) []conv.ModelInfo {
 }
 
 // UpstreamModels is the account's agent models from the catalog Google
-// last sent its agy; nil before agy fetched one.
+// last sent its agy (excluding internal models agyrelay does not expose);
+// nil before agy fetched one.
 func (c *Control) UpstreamModels(account string) []cloudcode.AgentModel {
-	return c.cfg.CloudCode.AgentModels(account)
+	raw := c.cfg.CloudCode.AgentModels(account)
+	if len(raw) == 0 {
+		return raw
+	}
+	out := make([]cloudcode.AgentModel, 0, len(raw))
+	for _, m := range raw {
+		if !conv.IsExcludedModel(m.Slug) {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // RefreshAccount samples the account's quota, starting its agy when none

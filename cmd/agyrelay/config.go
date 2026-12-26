@@ -19,7 +19,7 @@ import (
 //	{
 //	  "listen": "127.0.0.1:8787",
 //	  "data_dir": "./data",
-//	  "agy_bin": "/opt/agy-1.5.3/antigravity",
+//	  "agy_bin": "/opt/agyrelay/antigravity",
 //	  "trusted_proxies": ["127.0.0.0/8", "::1/128"]
 //	}
 //

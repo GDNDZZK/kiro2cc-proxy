@@ -139,9 +139,9 @@ func (s *Server) withSession(account string, r *http.Request) (*http.Request, er
 
 func sessionFromRequestID(requestID string) (string, bool) {
 	for _, prefix := range []string{customAgentRequestPrefix, agentRequestPrefix} {
-		if rest, ok := strings.CutPrefix(requestID, prefix); ok {
-			session, _, _ := strings.Cut(rest, "/")
-			return session, session != ""
+		if afterPrefix, ok := strings.CutPrefix(requestID, prefix); ok {
+			session, rest, hasSlash := strings.Cut(afterPrefix, "/")
+			return session, hasSlash && session != "" && rest != ""
 		}
 	}
 	return "", false

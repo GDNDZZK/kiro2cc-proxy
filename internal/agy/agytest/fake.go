@@ -406,9 +406,7 @@ type promptBlock struct {
 	Text     string `json:"text"`
 	MimeType string `json:"mimeType"`
 	Resource *struct {
-		MimeType string `json:"mimeType"`
-		Text     string `json:"text"`
-		Blob     string `json:"blob"`
+		Text string `json:"text"`
 	} `json:"resource"`
 }
 
@@ -783,15 +781,9 @@ func parsePrompt(blocks []promptBlock) (text string, steer fakeSteer) {
 		switch block.Type {
 		case "image":
 			parts = append(parts, fmt.Sprintf("[image:%s]", block.MimeType))
-		case "audio":
-			parts = append(parts, fmt.Sprintf("[audio:%s]", block.MimeType))
 		case "resource":
-			if block.Resource != nil {
-				if block.Resource.Text != "" {
-					parts = append(parts, strings.TrimSpace(block.Resource.Text))
-				} else if block.Resource.Blob != "" {
-					parts = append(parts, fmt.Sprintf("[resource:%s]", block.Resource.MimeType))
-				}
+			if block.Resource != nil && block.Resource.Text != "" {
+				parts = append(parts, strings.TrimSpace(block.Resource.Text))
 			}
 		case "text":
 			text = block.Text

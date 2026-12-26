@@ -106,6 +106,11 @@ func TestOriginalSnippetsMatch(t *testing.T) {
 			body:   "41 83 f9 0e 75 0a 48 8b bc 24 78 02 00 00 eb 12 41 83 f9 17 75 04 31 ff eb 08 48 8b bc 24 70 02 00 00 48 85 ff 0f 8e 02 00 00 00 90 90 c3",
 			locate: locateStepTruncationGate,
 		},
+		{
+			name:   "acp-media-mime",
+			body:   "49 3b 66 10 76 3c 55 48 89 e5 48 83 ec 10 48 89 44 24 20 e8 48 00 00 00 90 48 83 fb 06 7c 1f 8b 08 0f b7 50 04 48 c1 e2 20 48 09 d1 48 ba 69 6d 61 67 65 2f 00 00 48 39 ca 0f 94 c0 eb 02 31 c0 c9 c3",
+			locate: locateReturnTrue,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -154,6 +159,32 @@ func TestMatchCheckpointOverride(t *testing.T) {
 	// Reject when MergeConfigsDedup is outside the skipped fallthrough range.
 	if bad := matchCheckpointOverride(body, []int{0x00}, []int{0x17}); len(bad) != 0 {
 		t.Fatalf("got %d matches with merge outside fallthrough, want 0", len(bad))
+	}
+
+	// Also cover near rel32 JE (0f 84 rel32 -> e9 rel32; 90).
+	body32 := hexBytes(t,
+		"e8 00 00 00 00 "+ // 0x00: call selectCheckpointExperimentKey
+			"90 90 "+ // 0x05: setup
+			"ff d2 "+ // 0x07: call rdx
+			"84 c0 "+ // 0x09: test al, al
+			"0f 84 07 00 00 00 "+ // 0x0b: je rel32 -> 0x18
+			"90 90 "+ // 0x11: override prep
+			"e8 00 00 00 00 "+ // 0x13: call MergeConfigsDedup
+			"48 8b 44 24 50 "+ // 0x18: mov rax, [rsp+0x50]
+			"c9 c3", // 0x1d: leave; ret
+	)
+	hits32 := matchCheckpointOverride(body32, []int{0x00}, []int{0x13})
+	if len(hits32) != 1 {
+		t.Fatalf("rel32: got %d matches, want 1", len(hits32))
+	}
+	if err := hits32[0](); err != nil {
+		t.Fatalf("rel32 rewrite error: %v", err)
+	}
+	if body32[0x0b] != opJmpRel32 || body32[0x10] != opNOP {
+		t.Fatalf("rel32 rewritten = % x, want e9 ... 90", body32[0x0b:0x11])
+	}
+	if rel := int32(binary.LittleEndian.Uint32(body32[0x0c:0x10])); 0x0b+5+int(rel) != 0x18 {
+		t.Fatalf("rel32 jmp target = %#x, want 0x18", 0x0b+5+int(rel))
 	}
 }
 

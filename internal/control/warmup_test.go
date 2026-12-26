@@ -595,3 +595,17 @@ func TestWarmupIncludesDedicatedAccount(t *testing.T) {
 		}
 	}
 }
+
+func TestSetAccountRoutingRejectsExcludedModels(t *testing.T) {
+	e := newWarmupEnv(t)
+	ctx := context.Background()
+	acct, err := e.ctl.AddAccount(ctx, "main", []string{agytest.EnvRun + "=1"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = e.ctl.SetAccountRouting(ctx, acct.ID(), 0, false, []string{"gemini-pro-orchestrator-neon"})
+	var input *InputError
+	if !errors.As(err, &input) {
+		t.Fatalf("SetAccountRouting(orchestrator) err = %v, want *InputError", err)
+	}
+}

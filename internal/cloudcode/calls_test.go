@@ -65,6 +65,13 @@ func TestGenerationCallsAreTaggedWithTheirSession(t *testing.T) {
 		t.Fatalf("custom_agent call = %+v", got)
 	}
 
+	for _, malformed := range []string{"agent/", "custom_agent/", "custom_agent/only-one-segment", "custom_agent/sess/"} {
+		bad, _ := generationRequest(t, malformed)
+		if got := callOf(bad); got.session != "" {
+			t.Fatalf("malformed requestId %q tagged with %q", malformed, got.session)
+		}
+	}
+
 	checkpoint, _ := generationRequest(t, "checkpoint/19a9b874-d9cd-4c2c-83dc-ce5fa2c6a153")
 	if got := callOf(checkpoint); got.session != "" {
 		t.Fatalf("checkpoint call tagged with %q", got.session)

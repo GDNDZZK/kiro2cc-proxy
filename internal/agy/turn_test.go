@@ -643,4 +643,13 @@ func TestOnServerRequestPermission(t *testing.T) {
 	if _, err := p.onServerRequest("fs/read_text_file", json.RawMessage(`{}`)); err == nil {
 		t.Fatal("expected error for unsupported server request")
 	}
+
+	malformed, err := p.onServerRequest("session/request_permission", json.RawMessage(`{bad json`))
+	if err != nil {
+		t.Fatalf("malformed permission request returned error: %v", err)
+	}
+	raw, _ := json.Marshal(malformed)
+	if !strings.Contains(string(raw), `"cancelled"`) {
+		t.Fatalf("malformed permission request outcome = %s, want cancelled", raw)
+	}
 }

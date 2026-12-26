@@ -114,33 +114,17 @@ type ContentBlock struct {
 type Resource struct {
 	URI      string `json:"uri"`
 	MimeType string `json:"mimeType"`
-	Text     string `json:"text,omitempty"`
-	Blob     string `json:"blob,omitempty"`
+	Text     string `json:"text"`
 }
-
-const mediaBlobURI = "attachment://blob"
 
 func TextBlock(text string) ContentBlock { return ContentBlock{Type: "text", Text: text} }
 
-// MediaBlock encodes inline base64 media using native ACP block types:
-// "image" for image/*, "audio" for audio/*, and an embedded binary "resource"
-// (blob) for other attachments such as application/pdf and video/*.
+// MediaBlock encodes inline base64 media. ACP's "image" block is the wire
+// carrier for all inline media and document attachments once agy's
+// isImageMimeType check is patched (agy 1.5.32's resource/blob handler silently
+// drops text/* and Office documents).
 func MediaBlock(data, mimeType string) ContentBlock {
-	switch {
-	case strings.HasPrefix(mimeType, "image/"):
-		return ContentBlock{Type: "image", Data: data, MimeType: mimeType}
-	case strings.HasPrefix(mimeType, "audio/"):
-		return ContentBlock{Type: "audio", Data: data, MimeType: mimeType}
-	default:
-		return ContentBlock{
-			Type: "resource",
-			Resource: &Resource{
-				URI:      mediaBlobURI,
-				MimeType: mimeType,
-				Blob:     data,
-			},
-		}
-	}
+	return ContentBlock{Type: "image", Data: data, MimeType: mimeType}
 }
 
 // Proc is one running `agy acp --process-per-session` front process; each
@@ -678,7 +662,10 @@ func (p *Proc) onServerRequest(method string, params json.RawMessage) (any, erro
 		} `json:"toolCall"`
 		Options []permissionOption `json:"options"`
 	}
-	_ = json.Unmarshal(params, &req)
+	if err := json.Unmarshal(params, &req); err != nil {
+		p.log.Warn("malformed agy permission request", "err", err)
+		return map[string]any{"outcome": map[string]string{"outcome": "cancelled"}}, nil
+	}
 	p.mu.Lock()
 	allowed := req.SessionID != "" && p.allowedTools[req.SessionID][req.ToolCall.Name]
 	p.mu.Unlock()
