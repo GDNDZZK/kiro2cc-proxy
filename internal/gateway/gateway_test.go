@@ -313,7 +313,10 @@ type acpRequest struct {
 			Data     string `json:"data"`
 			MimeType string `json:"mimeType"`
 			Resource *struct {
-				Text string `json:"text"`
+				URI      string `json:"uri"`
+				MimeType string `json:"mimeType"`
+				Text     string `json:"text"`
+				Blob     string `json:"blob"`
 			} `json:"resource"`
 		} `json:"prompt"`
 		Meta struct {
@@ -1134,9 +1137,13 @@ func TestFreshPromptCarriesHistoryImages(t *testing.T) {
 
 	var got []string
 	for _, block := range blocks[:len(blocks)-1] {
+		if block.Type == "resource" && block.Resource != nil {
+			got = append(got, block.Type+":"+block.Resource.MimeType+":"+block.Resource.Blob)
+			continue
+		}
 		got = append(got, block.Type+":"+block.MimeType+":"+block.Data)
 	}
-	want := []string{"image:image/png:AAAA", "image:audio/wav:BBBB", "image:application/pdf:CCCC"}
+	want := []string{"image:image/png:AAAA", "audio:audio/wav:BBBB", "resource:application/pdf:CCCC"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("blocks before the text = %v, want %v", got, want)
 	}
@@ -1292,8 +1299,9 @@ func TestMultimodalPromptAndToolResult(t *testing.T) {
 	}
 	blocks := prompts[0].Params.Prompt
 	if len(blocks) != 3 ||
-		blocks[0].Type != "image" || blocks[0].MimeType != "audio/wav" || blocks[0].Data != "AQIDBA==" ||
-		blocks[1].Type != "image" || blocks[1].MimeType != "application/pdf" || blocks[1].Data != "JVBERi0xLjQK" {
+		blocks[0].Type != "audio" || blocks[0].MimeType != "audio/wav" || blocks[0].Data != "AQIDBA==" ||
+		blocks[1].Type != "resource" || blocks[1].Resource == nil ||
+		blocks[1].Resource.MimeType != "application/pdf" || blocks[1].Resource.Blob != "JVBERi0xLjQK" {
 		t.Fatalf("initial prompt blocks = %+v", blocks)
 	}
 }

@@ -114,15 +114,33 @@ type ContentBlock struct {
 type Resource struct {
 	URI      string `json:"uri"`
 	MimeType string `json:"mimeType"`
-	Text     string `json:"text"`
+	Text     string `json:"text,omitempty"`
+	Blob     string `json:"blob,omitempty"`
 }
+
+const mediaBlobURI = "attachment://blob"
 
 func TextBlock(text string) ContentBlock { return ContentBlock{Type: "text", Text: text} }
 
-// MediaBlock encodes inline base64 media. ACP's "image" block is the wire
-// carrier for all inline media once agy's isImageMimeType check is patched.
+// MediaBlock encodes inline base64 media using native ACP block types:
+// "image" for image/*, "audio" for audio/*, and an embedded binary "resource"
+// (blob) for other attachments such as application/pdf and video/*.
 func MediaBlock(data, mimeType string) ContentBlock {
-	return ContentBlock{Type: "image", Data: data, MimeType: mimeType}
+	switch {
+	case strings.HasPrefix(mimeType, "image/"):
+		return ContentBlock{Type: "image", Data: data, MimeType: mimeType}
+	case strings.HasPrefix(mimeType, "audio/"):
+		return ContentBlock{Type: "audio", Data: data, MimeType: mimeType}
+	default:
+		return ContentBlock{
+			Type: "resource",
+			Resource: &Resource{
+				URI:      mediaBlobURI,
+				MimeType: mimeType,
+				Blob:     data,
+			},
+		}
+	}
 }
 
 // Proc is one running `agy acp --process-per-session` front process; each
