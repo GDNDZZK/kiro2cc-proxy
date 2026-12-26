@@ -10,7 +10,7 @@
 set -euo pipefail
 
 # Must be in `pinned` in internal/agybin/agybin.go (linux/amd64, glibc).
-readonly version=1.5.3
+readonly version=1.5.32
 readonly url=https://github.com/google-antigravity/antigravity-cli/releases/download/$version/agy_cli_linux_x64.tar.gz
 
 if (($# != 1)); then

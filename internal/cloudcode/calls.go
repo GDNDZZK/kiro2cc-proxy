@@ -12,12 +12,14 @@ import (
 )
 
 // agy's generation calls name the ACP session they serve in the body:
-// "requestId": "agent/<session id>/<unix ms>/<uuid>/<n>" (verified on
-// 1.5.3). Its checkpoint summaries ("checkpoint/<uuid>") serve none.
+// "requestId": "agent/<session id>/..." or "custom_agent/<session id>/..."
+// (custom_agent/ under --agent in agy 1.5.32). Checkpoint summaries
+// ("checkpoint/<uuid>") serve none.
 const (
-	generationSuffix   = "/v1internal:streamGenerateContent"
-	agentRequestPrefix = "agent/"
-	retryInfoType      = "type.googleapis.com/google.rpc.RetryInfo"
+	generationSuffix         = "/v1internal:streamGenerateContent"
+	agentRequestPrefix       = "agent/"
+	customAgentRequestPrefix = "custom_agent/"
+	retryInfoType            = "type.googleapis.com/google.rpc.RetryInfo"
 )
 
 // defaultAgentTools are built-in tools removed by the relay's custom agent
@@ -121,11 +123,10 @@ func (s *Server) withSession(account string, r *http.Request) (*http.Request, er
 		s.log.Warn("generation call not watched: body is not JSON", "account", account, "err", err)
 		return r, nil
 	}
-	rest, ok := strings.CutPrefix(body.RequestID, agentRequestPrefix)
+	session, ok := sessionFromRequestID(body.RequestID)
 	if !ok {
 		return r, nil
 	}
-	session, _, _ := strings.Cut(rest, "/")
 	c := call{
 		session:     session,
 		model:       body.Model,
@@ -134,6 +135,16 @@ func (s *Server) withSession(account string, r *http.Request) (*http.Request, er
 		capture:     s.beginCapture(account, session, body.RequestID, body.Model, raw),
 	}
 	return r.WithContext(context.WithValue(r.Context(), callKey{}, c)), nil
+}
+
+func sessionFromRequestID(requestID string) (string, bool) {
+	for _, prefix := range []string{customAgentRequestPrefix, agentRequestPrefix} {
+		if rest, ok := strings.CutPrefix(requestID, prefix); ok {
+			session, _, _ := strings.Cut(rest, "/")
+			return session, session != ""
+		}
+	}
+	return "", false
 }
 
 func callOf(r *http.Request) call {

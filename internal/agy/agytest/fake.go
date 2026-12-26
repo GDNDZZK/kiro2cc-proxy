@@ -528,7 +528,7 @@ func (f *fake) handle(msg rpcMessage) {
 		time.Sleep(f.initDelay)
 		f.reply(msg.ID, map[string]any{
 			"protocolVersion":   1,
-			"agentInfo":         map[string]string{"name": "fake-agy", "version": "1.5.3"},
+			"agentInfo":         map[string]string{"name": "fake-agy", "version": "1.5.32"},
 			"agentCapabilities": map[string]any{"sessionCapabilities": map[string]any{"resume": map[string]any{}}},
 		})
 	case "session/new":
@@ -1149,7 +1149,7 @@ func (t tokenTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 func callTool(ctx context.Context, s *fakeSession, name string, args json.RawMessage) (string, error) {
-	client := mcp.NewClient(&mcp.Implementation{Name: "fake-agy", Version: "1.5.3"}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "fake-agy", Version: "1.5.32"}, nil)
 	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:             s.url,
 		HTTPClient:           &http.Client{Transport: tokenTransport{header: s.headerName, token: s.token}},

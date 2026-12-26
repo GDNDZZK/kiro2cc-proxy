@@ -504,3 +504,111 @@ func TestStartProcAndLoginDisableAutoUpdateAndTelemetry(t *testing.T) {
 		t.Fatalf("StartLogin env = %v, missing AGY_CLI_DISABLE_AUTO_UPDATE=true", login.cmd.Env)
 	}
 }
+
+func TestOnServerRequestPermission(t *testing.T) {
+	p := &Proc{
+		log:          slog.New(slog.DiscardHandler),
+		allowedTools: map[string]bool{ModelToolName("echo"): true},
+	}
+
+	cases := []struct {
+		name       string
+		tool       string
+		options    []permissionOption
+		wantOption string
+		wantStatus string
+	}{
+		{
+			name: "registered_bridge_tool_gets_allow_once",
+			tool: "mcp_local_echo",
+			options: []permissionOption{
+				{OptionID: "allow-conv", Kind: "allow_conversation"},
+				{OptionID: "allow-1", Kind: "allow_once"},
+				{OptionID: "deny-1", Kind: "reject_once"},
+			},
+			wantOption: "allow-1",
+			wantStatus: "selected",
+		},
+		{
+			name: "registered_bridge_tool_refuses_persistent_only_allow",
+			tool: "mcp_local_echo",
+			options: []permissionOption{
+				{OptionID: "allow-conv", Kind: "allow_conversation"},
+				{OptionID: "deny-1", Kind: "reject_once"},
+			},
+			wantOption: "deny-1",
+			wantStatus: "selected",
+		},
+		{
+			name: "unregistered_mcp_local_tool_denied",
+			tool: "mcp_local_other",
+			options: []permissionOption{
+				{OptionID: "allow-1", Kind: "allow_once"},
+				{OptionID: "deny-1", Kind: "reject_once"},
+			},
+			wantOption: "deny-1",
+			wantStatus: "selected",
+		},
+		{
+			name: "native_tool_denied",
+			tool: "run_command",
+			options: []permissionOption{
+				{OptionID: "allow-1", Kind: "allow_once"},
+				{OptionID: "deny-1", Kind: "reject_once"},
+			},
+			wantOption: "deny-1",
+			wantStatus: "selected",
+		},
+		{
+			name: "builtin_manage_task_denied",
+			tool: "manage_task",
+			options: []permissionOption{
+				{OptionID: "allow-1", Kind: "allow_once"},
+				{OptionID: "deny-1", Kind: "reject_once"},
+			},
+			wantOption: "deny-1",
+			wantStatus: "selected",
+		},
+		{
+			name: "no_reject_option_cancels",
+			tool: "read_file",
+			options: []permissionOption{
+				{OptionID: "allow-1", Kind: "allow_once"},
+			},
+			wantStatus: "cancelled",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			params, err := json.Marshal(map[string]any{
+				"toolCall": map[string]any{"name": tc.tool},
+				"options":  tc.options,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := p.onServerRequest("session/request_permission", params)
+			if err != nil {
+				t.Fatalf("onServerRequest error: %v", err)
+			}
+			raw, _ := json.Marshal(resp)
+			var parsed struct {
+				Outcome struct {
+					Outcome  string `json:"outcome"`
+					OptionID string `json:"optionId"`
+				} `json:"outcome"`
+			}
+			if err := json.Unmarshal(raw, &parsed); err != nil {
+				t.Fatal(err)
+			}
+			if parsed.Outcome.Outcome != tc.wantStatus || parsed.Outcome.OptionID != tc.wantOption {
+				t.Fatalf("outcome = %+v, want status=%q optionId=%q", parsed.Outcome, tc.wantStatus, tc.wantOption)
+			}
+		})
+	}
+
+	if _, err := p.onServerRequest("fs/read_text_file", json.RawMessage(`{}`)); err == nil {
+		t.Fatal("expected error for unsupported server request")
+	}
+}

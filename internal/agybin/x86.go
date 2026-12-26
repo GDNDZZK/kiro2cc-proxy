@@ -56,7 +56,6 @@ const (
 	ccBE uint8 = 0x6 // below or equal (unsigned <=)
 	ccL  uint8 = 0xc // less (signed <)
 	ccLE uint8 = 0xe // less or equal (signed <=)
-	ccG  uint8 = 0xf // greater (signed >)
 )
 
 // branch is a decoded relative jump (Jcc or JMP) within a function body.

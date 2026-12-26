@@ -51,6 +51,8 @@ const (
 type Profile struct {
 	Name    string
 	Content string
+	// Tools lists the normalized client tool names registered for this profile.
+	Tools []string
 }
 
 // NewProfile renders the profile for the given eager tool names. The name
@@ -61,7 +63,7 @@ func NewProfile(toolNames []string) Profile {
 	tools = slices.Compact(tools)
 	digest := sha256.Sum256([]byte(profileMarkdown("", tools)))
 	name := profilePrefix + hex.EncodeToString(digest[:])[:12]
-	return Profile{Name: name, Content: profileMarkdown(name, tools)}
+	return Profile{Name: name, Content: profileMarkdown(name, tools), Tools: tools}
 }
 
 func profileMarkdown(name string, tools []string) string {

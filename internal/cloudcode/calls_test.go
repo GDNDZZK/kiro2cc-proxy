@@ -60,6 +60,11 @@ func TestGenerationCallsAreTaggedWithTheirSession(t *testing.T) {
 		t.Fatalf("body sent upstream = %s", sent)
 	}
 
+	custom, _ := generationRequest(t, "custom_agent/a0f08790-ae7d-4b92-8266-0817ad3d2089/1798289271273/13c84e3f-2ccd-490f-9a21-bf79911480a6/1")
+	if got := callOf(custom); got.session != "a0f08790-ae7d-4b92-8266-0817ad3d2089" {
+		t.Fatalf("custom_agent call = %+v", got)
+	}
+
 	checkpoint, _ := generationRequest(t, "checkpoint/19a9b874-d9cd-4c2c-83dc-ce5fa2c6a153")
 	if got := callOf(checkpoint); got.session != "" {
 		t.Fatalf("checkpoint call tagged with %q", got.session)

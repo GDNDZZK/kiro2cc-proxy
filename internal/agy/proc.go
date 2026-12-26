@@ -54,6 +54,10 @@ type ProcConfig struct {
 	Workdir string
 	// Agent selects the custom agent profile (--agent).
 	Agent string
+	// AllowedTools lists the client tool names registered for this profile.
+	// Permission requests for their exact mcp_local_<tool> names receive a
+	// single-use allow_once approval; all other tool requests are denied.
+	AllowedTools []string
 	// CloudCodeEndpoint, when set, points agy at a loopback Cloud Code proxy.
 	CloudCodeEndpoint string
 	// Env is appended to the minimal environment (HOME, PATH, LANG).
@@ -135,9 +139,10 @@ type Proc struct {
 	stdin io.WriteCloser
 	rpc   *rpcConn
 
-	canResume bool
-	version   string
-	started   time.Time
+	canResume    bool
+	version      string
+	started      time.Time
+	allowedTools map[string]bool
 
 	done    chan struct{}
 	exitErr error
@@ -199,16 +204,23 @@ func StartProc(ctx context.Context, cfg ProcConfig) (*Proc, error) {
 	if err != nil {
 		return nil, fmt.Errorf("agy stdout: %w", err)
 	}
+	allowed := make(map[string]bool, len(cfg.AllowedTools))
+	for _, name := range cfg.AllowedTools {
+		if name != "" {
+			allowed[ModelToolName(name)] = true
+		}
+	}
 	p := &Proc{
-		cfg:        cfg,
-		log:        log.With("agent", cfg.Agent),
-		cmd:        cmd,
-		stdin:      stdin,
-		done:       make(chan struct{}),
-		listeners:  map[string]func(json.RawMessage){},
-		suppressed: map[string]bool{},
-		live:       map[string]bool{},
-		reopening:  map[string]int{},
+		cfg:          cfg,
+		log:          log.With("agent", cfg.Agent),
+		cmd:          cmd,
+		stdin:        stdin,
+		allowedTools: allowed,
+		done:         make(chan struct{}),
+		listeners:    map[string]func(json.RawMessage){},
+		suppressed:   map[string]bool{},
+		live:         map[string]bool{},
+		reopening:    map[string]int{},
 	}
 	p.stderr.limit = stderrTailBytes
 	cmd.Stderr = &p.stderr
@@ -625,20 +637,33 @@ type permissionOption struct {
 	Kind     string `json:"kind"`
 }
 
-// onServerRequest answers agy's requests. Permission requests are denied:
-// under the profile agy has no native tool worth approving, and approving
-// would let a model act on this server.
+const permissionAllowOnce = "allow_once"
+
+// onServerRequest answers agy's requests. Registered bridge client tools
+// (mcp_local_<tool>) get a single-use allow_once approval; everything else
+// (native tools, built-in resource/task helpers, unregistered tools) is denied
+// so a model cannot act on this server.
 func (p *Proc) onServerRequest(method string, params json.RawMessage) (any, error) {
 	if method != "session/request_permission" {
 		return nil, fmt.Errorf("client capability not enabled: %s", method)
 	}
 	var req struct {
+		ToolCall struct {
+			Name string `json:"name"`
+		} `json:"toolCall"`
 		Options []permissionOption `json:"options"`
 	}
 	_ = json.Unmarshal(params, &req)
+	if p.allowedTools[req.ToolCall.Name] {
+		for _, option := range req.Options {
+			if option.Kind == permissionAllowOnce {
+				return map[string]any{"outcome": map[string]string{"outcome": "selected", "optionId": option.OptionID}}, nil
+			}
+		}
+	}
 	for _, option := range req.Options {
 		if strings.HasPrefix(option.Kind, "reject") {
-			p.log.Warn("denied agy permission request", "option", option.OptionID)
+			p.log.Warn("denied agy permission request", "tool", req.ToolCall.Name, "option", option.OptionID)
 			return map[string]any{"outcome": map[string]string{"outcome": "selected", "optionId": option.OptionID}}, nil
 		}
 	}

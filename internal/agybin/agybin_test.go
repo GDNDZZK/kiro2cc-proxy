@@ -63,7 +63,7 @@ func TestShortSymbolName(t *testing.T) {
 }
 
 // TestOriginalSnippetsMatch verifies the structural locators match the exact
-// agy 1.5.3 instruction snippets once. End-to-end compatibility across agy
+// agy 1.5.32 instruction snippets once. End-to-end compatibility across agy
 // builds is verified against real executables (TestPinnedBuild / check-agy).
 func TestOriginalSnippetsMatch(t *testing.T) {
 	cases := []struct {
@@ -102,14 +102,9 @@ func TestOriginalSnippetsMatch(t *testing.T) {
 			locate: locateUserInputMaxTokens,
 		},
 		{
-			name:   "context-gate-4b",
-			body:   "83 fa 0e 75 0a 48 8b bc 24 18 02 00 00 eb 11 83 fa 17 75 04 31 ff eb 08 48 8b bc 24 10 02 00 00 48 85 ff 7f 01 90 c3",
-			locate: locateStepUserInputLimit,
-		},
-		{
 			name:   "full-step-output",
-			body:   "83 fa 0e 75 0a 48 8b bc 24 18 02 00 00 eb 11 83 fa 17 75 04 31 ff eb 08 48 8b bc 24 10 02 00 00 48 85 ff 7f 01 90 c3",
-			locate: locateStepDefaultLimit,
+			body:   "41 83 f9 0e 75 0a 48 8b bc 24 78 02 00 00 eb 12 41 83 f9 17 75 04 31 ff eb 08 48 8b bc 24 70 02 00 00 48 85 ff 0f 8e 02 00 00 00 90 90 c3",
+			locate: locateStepTruncationGate,
 		},
 		{
 			name:   "acp-media-mime",
@@ -131,6 +126,39 @@ func TestOriginalSnippetsMatch(t *testing.T) {
 				t.Fatalf("rewrite error: %v", err)
 			}
 		})
+	}
+}
+
+func TestMatchCheckpointOverride(t *testing.T) {
+	// Exact shape of agy 1.5.32 config.applyCheckpointExperimentOverride:
+	//   call selectCheckpointExperimentKey (at 0x00); ...; call rdx; nopl (%rax);
+	//   test al, al; je +0x07 (past call MergeConfigsDedup); ...; mov rax,[rsp+0x50]; leave; ret.
+	body := hexBytes(t,
+		"e8 00 00 00 00 "+ // 0x00: call selectCheckpointExperimentKey
+			"90 90 "+ // 0x05: setup
+			"ff d2 "+ // 0x07: call rdx
+			"0f 1f 00 "+ // 0x09: nopl (%rax)
+			"84 c0 "+ // 0x0c: test al, al
+			"74 07 "+ // 0x0e: je -> 0x17
+			"90 90 "+ // 0x10: override prep
+			"e8 00 00 00 00 "+ // 0x12: call MergeConfigsDedup
+			"48 8b 44 24 50 "+ // 0x17: mov rax, [rsp+0x50]
+			"c9 c3", // 0x1c: leave; ret
+	)
+	hits := matchCheckpointOverride(body, []int{0x00}, []int{0x12})
+	if len(hits) != 1 {
+		t.Fatalf("got %d matches, want 1", len(hits))
+	}
+	if err := hits[0](); err != nil {
+		t.Fatalf("rewrite error: %v", err)
+	}
+	if body[0x0e] != opJmpRel8 || body[0x0f] != 0x07 {
+		t.Fatalf("rewritten branch = %x %x, want eb 07", body[0x0e], body[0x0f])
+	}
+
+	// Reject when MergeConfigsDedup is outside the skipped fallthrough range.
+	if bad := matchCheckpointOverride(body, []int{0x00}, []int{0x17}); len(bad) != 0 {
+		t.Fatalf("got %d matches with merge outside fallthrough, want 0", len(bad))
 	}
 }
 

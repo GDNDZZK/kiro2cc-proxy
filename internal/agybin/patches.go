@@ -43,15 +43,16 @@ const (
 
 // Trailing package-qualified Go symbol names resolved uniquely via pclntab.
 const (
-	fnCallToolRaw                     = "mcpcore.(*McpClientSessionInstance).callToolRaw"
+	fnCallToolMCP                     = "mcpcore.(*McpClientSessionInstance).callToolMCP"
 	fnCallToolTimeoutError            = "mcpcore.(*McpClientSessionInstance).formatCallToolTimeoutError"
-	fnOutputTruncation                = "tooldecorators.newOutputTruncationDecorator.func1"
+	fnOutputTruncation                = "tooldecorators.newOutputTruncationDecoratorWithMode.func1"
 	fnOffersContextWindow             = "model.SelectorModel.offersContextWindow"
 	fnStoreContextWindow              = "store.(*Store).ContextWindow"
 	fnStoreWindowChoice               = "store.(*Store).ContextWindowChoice"
 	fnCheckpointConfig                = "utils.GetCheckpointConfig"
-	fnCheckpointOverride              = "config.applyFeatureProviderCheckpointOverrideConfig"
+	fnCheckpointOverride              = "config.applyCheckpointExperimentOverride"
 	fnSelectCheckpointExpKey          = "config.selectCheckpointExperimentKey"
+	fnMergeCheckpointConfigsDedup     = "config.MergeConfigsDedup[go.shape.*uint8]"
 	fnMaxTokensForStep                = "chatconverters.(*TrajectoryChatConverter).getMaxTokensForStep"
 	fnStepToMessage                   = "serializers.DefaultSerializer.stepToMessage"
 	fnFileWatcherListen               = "file_watcher.(*FileWatcherDefault).listenAndForwardEvents"
@@ -68,10 +69,8 @@ const (
 	fnOSRename                        = "os.rename"
 	fnOSRenameExported                = "os.Rename"
 	fnAuthstoreWriteFileAtomic        = "authstore.writeFileAtomic"
-	fnCLIFileTokenUpdate              = "auth.(*cliFileTokenStorage).updateStoredToken"
-	fnCLIFileTokenSaveUserTier        = "auth.(*cliFileTokenStorage).SaveUserTier"
 	fnFileTokenUpdate                 = "codeassistclient.(*fileTokenStorage).UpdateStoredToken"
-	fnACPRememberMethod               = "acpauth.RememberMethod"
+	fnAuthRememberMethod              = "auth.RememberMethod"
 	fnSendRecoveryMessage             = "cortex.(*CascadeManager).sendRecoveryMessage"
 	fnFmtSprintf                      = "fmt.Sprintf"
 	fnMessagesClientSend              = "messages.(*Client).Send"
@@ -128,7 +127,7 @@ var patches = []patch{
 		// and its error message so they agree.
 		name: "mcp-call-timeout",
 		sites: []site{
-			{function: fnCallToolRaw, locate: locateImm64(defaultMCPCallTimeout.Nanoseconds(), patchedMCPCallTimeout.Nanoseconds())},
+			{function: fnCallToolMCP, locate: locateImm64(defaultMCPCallTimeout.Nanoseconds(), patchedMCPCallTimeout.Nanoseconds())},
 			{function: fnCallToolTimeoutError, locate: locateImm64(defaultMCPCallTimeout.Nanoseconds(), patchedMCPCallTimeout.Nanoseconds())},
 		},
 	},
@@ -164,8 +163,9 @@ var patches = []patch{
 		},
 	},
 	{
-		// Gate 3B: after selectCheckpointExperimentKey, NOP the JNE on
-		// HasFlag so experiments never override checkpointing.
+		// Gate 3B: after selectCheckpointExperimentKey and the indirect flag
+		// check, turn `je return_original` into an unconditional JMP so
+		// experiments never override checkpointing.
 		name: "context-gate-3b",
 		sites: []site{
 			{function: fnCheckpointOverride, locate: locateCheckpointOverride},
@@ -180,19 +180,12 @@ var patches = []patch{
 		},
 	},
 	{
-		// Gate 4B: step type 0x0e (USER_INPUT) uses token limit 0, matching
-		// step type 0x17 (CHECKPOINT).
-		name: "context-gate-4b",
-		sites: []site{
-			{function: fnStepToMessage, locate: locateStepUserInputLimit},
-		},
-	},
-	{
-		// Every other step type in stepToMessage also gets token limit 0 so
-		// large tool results are not truncated with "<truncated N bytes>".
+		// Bypass the OneHarness serializer per-step truncation gate for both
+		// USER_INPUT (0x0e) and default/tool steps so large prompts and tool
+		// results are not truncated with "<truncated N bytes>".
 		name: "full-step-output",
 		sites: []site{
-			{function: fnStepToMessage, locate: locateStepDefaultLimit},
+			{function: fnStepToMessage, locate: locateStepTruncationGate},
 		},
 	},
 	{
@@ -240,11 +233,13 @@ var patches = []patch{
 		// permanently corrupts the token file; concurrent readers or SIGKILL can
 		// also observe an empty/truncated file.
 		//
-		// Fix: redirect the single `call os.WriteFile` in each of the 4 writers to
-		// agy's own standalone helper authstore.writeFileAtomic(path, data) error,
-		// which creates an exclusive 0600 temp file (".<base>-*") in the same
-		// directory, writes, closes, atomically renames over path, and defers
-		// os.Remove(tmp).
+		// Fix: redirect the single `call os.WriteFile` in the remaining
+		// non-atomic writers to agy's own standalone helper
+		// authstore.writeFileAtomic(path, data) error, which creates an
+		// exclusive 0600 temp file (".<base>-*") in the same directory, writes,
+		// closes, atomically renames over path, and defers os.Remove(tmp).
+		// (cliFileTokenStorage switched to auth.writeTokenFileAtomically in
+		// agy 1.5.32.)
 		//
 		// Go amd64 ABIInternal bridge contract (verified in locateAtomicAuthWrite):
 		//   os.WriteFile(name string, data []byte, perm FileMode) error
@@ -265,10 +260,8 @@ var patches = []patch{
 		//     locate another standalone atomic-write helper with matching ABI.
 		name: "atomic-auth-write",
 		sites: []site{
-			{function: fnCLIFileTokenUpdate, locate: locateAtomicAuthWrite},
-			{function: fnCLIFileTokenSaveUserTier, locate: locateAtomicAuthWrite},
 			{function: fnFileTokenUpdate, locate: locateAtomicAuthWrite},
-			{function: fnACPRememberMethod, locate: locateAtomicAuthWrite},
+			{function: fnAuthRememberMethod, locate: locateAtomicAuthWrite},
 		},
 	},
 	{
@@ -431,31 +424,56 @@ func locateCheckpointOverride(im *image, fn function) ([]func() error, error) {
 	if err != nil {
 		return nil, err
 	}
+	mergeCalls, err := im.callsTo(fn, fnMergeCheckpointConfigsDedup)
+	if err != nil {
+		return nil, err
+	}
+	return matchCheckpointOverride(fn.body, selectCalls, mergeCalls), nil
+}
+
+// matchCheckpointOverride finds `call <indirect>; test al, al; je <return_original>`
+// after selectCheckpointExperimentKey whose fallthrough block merges the
+// experiment config, and rewrites the JE into an unconditional JMP.
+func matchCheckpointOverride(body []byte, selectCalls, mergeCalls []int) []func() error {
 	var hits []func() error
 	for _, callAt := range selectCalls {
-		end := min(len(fn.body), callAt+5+overrideScanWindow)
-		for pos := callAt + 5; pos < end; pos++ {
-			callSize, ok := decodeIndirectCall(fn.body, pos)
+		end := min(len(body), callAt+callRel32Size+overrideScanWindow)
+		for pos := callAt + callRel32Size; pos < end; pos++ {
+			callSize, ok := decodeIndirectCall(body, pos)
 			if !ok {
 				continue
 			}
-			testAt := pos + callSize
-			if testAt+len(testALAL) > end || !bytes.Equal(fn.body[testAt:testAt+len(testALAL)], testALAL) {
+			testAt := skipAlignNOPs(body, pos+callSize)
+			if testAt+len(testALAL) > end || !bytes.Equal(body[testAt:testAt+len(testALAL)], testALAL) {
 				continue
 			}
-			jne, ok := decodeJcc(fn.body, testAt+len(testALAL), ccNE)
-			if !ok || jne.target < 0 || jne.target >= len(fn.body) {
+			je, ok := decodeJcc(body, testAt+len(testALAL), ccE)
+			if !ok || je.target <= je.at+je.size || je.target >= len(body) {
 				continue
 			}
-			b := jne
+			if !hasCallInRange(mergeCalls, je.at+je.size, je.target) {
+				continue
+			}
+			if _, ok := findEpilogue(body, je.target, recoveryEpilogueWindow); !ok {
+				continue
+			}
+			b := je
 			hits = append(hits, func() error {
-				nopFill(fn.body[b.at : b.at+b.size])
-				return nil
+				return rewriteJccToJmp(body, b)
 			})
 			break
 		}
 	}
-	return hits, nil
+	return hits
+}
+
+func hasCallInRange(calls []int, lo, hi int) bool {
+	for _, at := range calls {
+		if at >= lo && at+callRel32Size <= hi {
+			return true
+		}
+	}
+	return false
 }
 
 func locateUserInputMaxTokens(_ *image, fn function) ([]func() error, error) {
@@ -499,112 +517,88 @@ func locateUserInputMaxTokens(_ *image, fn function) ([]func() error, error) {
 	return hits, nil
 }
 
-// stepLimitDispatch describes the step-type switch in DefaultSerializer.stepToMessage:
+// locateStepTruncationGate matches the step-type limit dispatch in
+// DefaultSerializer.stepToMessage:
 //
 //	switch step.Type {
-//	case 0x0e (USER_INPUT):  limit = maxUserInputTokens
+//	case 0x0e (USER_INPUT):  limit = maxTokensPerUserInput
 //	case 0x17 (CHECKPOINT):  limit = 0
-//	default:                 limit = maxStepTokens
+//	default:                 limit = maxTokensPerStep
 //	}
-//	if limit > 0 { truncate(...) }
-type stepLimitDispatch struct {
-	// redirectUser is true in je-layout (where case 0x0e jumps forward);
-	// otherwise [userStart, userEnd) is the inline load slot before jmp merge.
-	redirectUser bool
-	userBranch   branch
-	userStart    int
-	userEnd      int
-
-	// [defaultStart, merge) is the inline load slot for other step types
-	// (-1 when not identified).
-	defaultStart int
-	merge        int
-
-	zeroAt    int
-	zeroBytes []byte
-}
-
-func findStepLimitDispatches(body []byte) []stepLimitDispatch {
-	var hits []stepLimitDispatch
-	for at := 0; at < len(body); at++ {
-		if d, ok := matchStepLimitAt(body, at); ok {
-			hits = append(hits, d)
+//	if limit <= 0 { goto skip_truncation }
+//
+// and turns the final `jle skip_truncation` into an unconditional JMP.
+func locateStepTruncationGate(_ *image, fn function) ([]func() error, error) {
+	var hits []func() error
+	for at := 0; at < len(fn.body); at++ {
+		jle, ok := matchStepTruncationGateAt(fn.body, at)
+		if !ok {
+			continue
 		}
+		b := jle
+		hits = append(hits, func() error {
+			return rewriteJccToJmp(fn.body, b)
+		})
 	}
-	return hits
+	return hits, nil
 }
 
-func matchStepLimitAt(body []byte, at int) (stepLimitDispatch, bool) {
+func matchStepTruncationGateAt(body []byte, at int) (branch, bool) {
 	typeReg, imm, sz1, ok := decodeCmpR32Imm8(body, at)
 	if !ok || imm != oneHarnessStepUserInput {
-		return stepLimitDispatch{}, false
+		return branch{}, false
 	}
-	if d, ok := matchStepLimitFallthrough(body, at+sz1, typeReg); ok {
-		return d, true
-	}
-	return matchStepLimitJE(body, at+sz1, typeReg)
-}
-
-func matchStepLimitFallthrough(body []byte, afterCmp int, typeReg uint8) (stepLimitDispatch, bool) {
-	jne1, ok := decodeJcc(body, afterCmp, ccNE)
+	jne1, ok := decodeJcc(body, at+sz1, ccNE)
 	if !ok {
-		return stepLimitDispatch{}, false
+		return branch{}, false
 	}
 	userStart, cmp17At := jne1.at+jne1.size, jne1.target
 	if cmp17At <= userStart || cmp17At >= len(body) {
-		return stepLimitDispatch{}, false
+		return branch{}, false
 	}
 
 	reg2, imm2, sz2, ok := decodeCmpR32Imm8(body, cmp17At)
 	if !ok || reg2 != typeReg || imm2 != oneHarnessStepCheckpoint {
-		return stepLimitDispatch{}, false
+		return branch{}, false
 	}
 	jne2, ok := decodeJcc(body, cmp17At+sz2, ccNE)
 	if !ok {
-		return stepLimitDispatch{}, false
+		return branch{}, false
 	}
 	zeroAt := jne2.at + jne2.size
 	dstReg, zeroSize, ok := decodeZeroXor32(body, zeroAt)
 	if !ok {
-		return stepLimitDispatch{}, false
+		return branch{}, false
 	}
 	jmp2, ok := decodeJmp(body, zeroAt+zeroSize)
 	if !ok {
-		return stepLimitDispatch{}, false
+		return branch{}, false
 	}
 
 	defaultStart, merge := jne2.target, jmp2.target
 	if defaultStart < jmp2.at+jmp2.size || merge <= defaultStart || merge >= len(body) {
-		return stepLimitDispatch{}, false
+		return branch{}, false
 	}
 	userJmp, ok := trailingJmpTo(body, userStart, cmp17At, merge)
 	if !ok {
-		return stepLimitDispatch{}, false
+		return branch{}, false
 	}
 	userSlotLen := userJmp.at - userStart
 	defaultSlotLen := merge - defaultStart
 	if userSlotLen < zeroSize || userSlotLen > maxStepLoadSlotBytes ||
 		defaultSlotLen < zeroSize || defaultSlotLen > maxStepLoadSlotBytes {
-		return stepLimitDispatch{}, false
+		return branch{}, false
 	}
 
 	testReg, testSize, ok := decodeTestRR64(body, merge)
 	if !ok || testReg != dstReg {
-		return stepLimitDispatch{}, false
+		return branch{}, false
 	}
-	jg, ok := decodeJcc(body, merge+testSize, ccG)
-	if !ok || jg.target < 0 || jg.target >= len(body) {
-		return stepLimitDispatch{}, false
+	jle, ok := decodeJcc(body, merge+testSize, ccLE)
+	if !ok || jle.target <= jle.at+jle.size || jle.target >= len(body) {
+		return branch{}, false
 	}
-
-	return stepLimitDispatch{
-		userStart:    userStart,
-		userEnd:      userJmp.at,
-		defaultStart: defaultStart,
-		merge:        merge,
-		zeroAt:       zeroAt,
-		zeroBytes:    bytes.Clone(body[zeroAt : zeroAt+zeroSize]),
-	}, true
+	return jle, true
 }
 
 // trailingJmpTo finds a short (2B) or near (5B) JMP ending right at end whose
@@ -620,81 +614,6 @@ func trailingJmpTo(body []byte, minStart, end, wantTarget int) (branch, bool) {
 		}
 	}
 	return branch{}, false
-}
-
-func matchStepLimitJE(body []byte, afterCmp int, typeReg uint8) (stepLimitDispatch, bool) {
-	je1, ok := decodeJcc(body, afterCmp, ccE)
-	if !ok || je1.target < 0 || je1.target >= len(body) {
-		return stepLimitDispatch{}, false
-	}
-	cmp17At := skipAlignNOPs(body, je1.at+je1.size)
-	reg2, imm2, sz2, ok := decodeCmpR32Imm8(body, cmp17At)
-	if !ok || reg2 != typeReg || imm2 != oneHarnessStepCheckpoint {
-		return stepLimitDispatch{}, false
-	}
-	jne2, ok := decodeJcc(body, cmp17At+sz2, ccNE)
-	if !ok {
-		return stepLimitDispatch{}, false
-	}
-	scanStart := jne2.at + jne2.size
-	scanEnd := min(len(body), scanStart+48)
-	for pos := scanStart; pos < scanEnd; pos++ {
-		_, zeroSize, ok := decodeZeroXor32(body, pos)
-		if !ok {
-			continue
-		}
-		return stepLimitDispatch{
-			redirectUser: true,
-			userBranch:   je1,
-			defaultStart: -1,
-			zeroAt:       pos,
-			zeroBytes:    bytes.Clone(body[pos : pos+zeroSize]),
-		}, true
-	}
-	return stepLimitDispatch{}, false
-}
-
-func locateStepUserInputLimit(_ *image, fn function) ([]func() error, error) {
-	dispatches := findStepLimitDispatches(fn.body)
-	var hits []func() error
-	for _, d := range dispatches {
-		disp := d
-		hits = append(hits, func() error {
-			if !disp.redirectUser {
-				copy(fn.body[disp.userStart:], disp.zeroBytes)
-				nopFill(fn.body[disp.userStart+len(disp.zeroBytes) : disp.userEnd])
-				return nil
-			}
-			rel := disp.zeroAt - (disp.userBranch.at + disp.userBranch.size)
-			if disp.userBranch.size == 2 {
-				if rel < -128 || rel > 127 {
-					return fmt.Errorf("je redirect displacement %d out of rel8 range", rel)
-				}
-				fn.body[disp.userBranch.at+1] = byte(int8(rel))
-				return nil
-			}
-			binary.LittleEndian.PutUint32(fn.body[disp.userBranch.at+2:], uint32(int32(rel)))
-			return nil
-		})
-	}
-	return hits, nil
-}
-
-func locateStepDefaultLimit(_ *image, fn function) ([]func() error, error) {
-	dispatches := findStepLimitDispatches(fn.body)
-	var hits []func() error
-	for _, d := range dispatches {
-		if d.defaultStart < 0 {
-			continue
-		}
-		disp := d
-		hits = append(hits, func() error {
-			copy(fn.body[disp.defaultStart:], disp.zeroBytes)
-			nopFill(fn.body[disp.defaultStart+len(disp.zeroBytes) : disp.merge])
-			return nil
-		})
-	}
-	return hits, nil
 }
 
 func locateFileWatcherSelect(im *image, fn function) ([]func() error, error) {

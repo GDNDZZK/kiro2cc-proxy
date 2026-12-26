@@ -25,7 +25,7 @@ type Build struct {
 
 // pinned lists the accepted agy executables (linux/amd64).
 var pinned = []Build{
-	{Version: "1.5.3", SHA256: "7ca212748ca0dfda718efbc39a776a104472e7e9344d4b6ea147c543684f96a3"},
+	{Version: "1.5.32", SHA256: "810cd92324540c2299b72c291ff4fb10c2f688aa7cfbd4291be5ec030aec41a0"},
 }
 
 // SiteResult is the outcome of one patch site.

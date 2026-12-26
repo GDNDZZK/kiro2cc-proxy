@@ -1420,6 +1420,7 @@ func (a *Account) startProc(ctx context.Context, profile agy.Profile) (*agy.Proc
 		GeminiDir:         a.geminiDir,
 		Workdir:           a.workspace,
 		Agent:             profile.Name,
+		AllowedTools:      profile.Tools,
 		CloudCodeEndpoint: a.cloudCodeEndpoint,
 		Env:               a.Env(),
 		Log:               a.pool.log.With("account", name),
