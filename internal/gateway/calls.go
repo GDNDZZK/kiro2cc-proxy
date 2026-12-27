@@ -10,15 +10,19 @@ import (
 
 	"agyrelay/internal/bridge"
 	"agyrelay/internal/conv"
+	"agyrelay/internal/toolwrap"
 )
 
 var errTurnEnded = errors.New("turn ended before tool result arrived")
 
 // pendingCall is one client tool call shown to the client as a tool_call.
+// name/args are the client's original tool identity; upstreamName is the
+// wrapper name shown back to the model in parallel results.
 type pendingCall struct {
-	id   string
-	name string
-	args json.RawMessage
+	id           string
+	name         string
+	upstreamName string
+	args         json.RawMessage
 }
 
 // callGroup is one MCP tools/call from agy: a single client tool, or a
@@ -58,11 +62,12 @@ func newCallID(prefix string) string {
 
 // newGroup builds the group for one MCP call. A malformed parallel call is
 // answered at once with an error result for the model.
-func newGroup(name string, args json.RawMessage, known map[string]bool) (*callGroup, *bridge.Result) {
+func newGroup(name string, args json.RawMessage, known map[string]bool, plan *toolwrap.Plan) (*callGroup, *bridge.Result) {
 	if name != parallelToolName {
+		clientName, clientArgs := plan.ToClient(name, args)
 		return &callGroup{
 			id:    newCallID("call_"),
-			calls: []*pendingCall{{id: newCallID("call_"), name: name, args: args}},
+			calls: []*pendingCall{{id: newCallID("call_"), name: clientName, upstreamName: name, args: clientArgs}},
 			done:  make(chan struct{}),
 		}, nil
 	}
@@ -72,7 +77,8 @@ func newGroup(name string, args json.RawMessage, known map[string]bool) (*callGr
 	}
 	group := &callGroup{id: newCallID("batch_"), parallel: true, done: make(chan struct{})}
 	for _, call := range calls {
-		group.calls = append(group.calls, &pendingCall{id: newCallID("call_"), name: call.Name, args: call.Arguments})
+		clientName, clientArgs := plan.ToClient(call.Name, call.Arguments)
+		group.calls = append(group.calls, &pendingCall{id: newCallID("call_"), name: clientName, upstreamName: call.Name, args: clientArgs})
 	}
 	return group, nil
 }
@@ -160,7 +166,7 @@ func (h sessionTools) Call(ctx context.Context, name string, args json.RawMessag
 		g.mu.Unlock()
 		return bridge.Result{}, errors.New("no Antigravity turn is running for this session")
 	}
-	group, rejected := newGroup(name, args, h.sess.known)
+	group, rejected := newGroup(name, args, h.sess.known, h.sess.toolPlan)
 	if rejected != nil {
 		g.mu.Unlock()
 		return *rejected, nil

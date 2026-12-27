@@ -26,6 +26,7 @@ import (
 	"agyrelay/internal/conv"
 	"agyrelay/internal/pool"
 	"agyrelay/internal/sysprompt"
+	"agyrelay/internal/toolwrap"
 )
 
 func TestMain(m *testing.M) {
@@ -1107,7 +1108,7 @@ func TestHistoryNamesToolsAsTheModelCallsThem(t *testing.T) {
 	call := conv.Message{Role: conv.RoleAssistant, ToolCalls: []conv.ToolCall{{ID: "c1", Name: "read", Arguments: json.RawMessage(`{"path":"a.go"}`)}}}
 	result := conv.Message{Role: conv.RoleTool, ToolCallID: "c1", ToolName: "read", Text: "x"}
 	orphan := conv.Message{Role: conv.RoleTool, ToolCallID: "c0", Text: "y"}
-	got, _ := renderHistory([]conv.Message{call, result, orphan})
+	got, _ := renderHistory([]conv.Message{call, result, orphan}, nil)
 	readName := agy.ModelToolName("read")
 	for _, want := range []string{
 		"<assistant-tool-call name=\"" + readName + "\" id=\"c1\">\n{\"path\":\"a.go\",\"toolSummary\":\"\"}\n",
@@ -1130,7 +1131,7 @@ func TestFreshPromptCarriesHistoryImages(t *testing.T) {
 		{Role: conv.RoleAssistant, Text: "seen"},
 		{Role: conv.RoleUser, Text: "newest", Media: []conv.Media{{Data: "CCCC", MimeType: "application/pdf"}}},
 	}
-	blocks := freshPrompt(newTranscript(messages))
+	blocks := freshPrompt(newTranscript(messages), nil)
 
 	var got []string
 	for _, block := range blocks[:len(blocks)-1] {
@@ -5127,5 +5128,129 @@ func TestDistinctToolsetsShareOneFrontProcess(t *testing.T) {
 	}
 	if resB2.err != nil || resB2.text != "tool said: beta-ok" {
 		t.Fatalf("resB2 = %+v", resB2)
+	}
+}
+
+func TestGatewayToolWrapRoundTripParallelHistoryAndRefusal(t *testing.T) {
+	h := newHarness(t, 1, nil)
+	h.gw.SetToolWrap(toolwrap.DefaultWrappers, true, toolwrap.DefaultSignatures, true)
+	ctx := context.Background()
+	model := "gemini-3.8-flash"
+
+	piTools := []conv.ToolSpec{
+		{
+			Name:        "read",
+			Description: "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp).",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"number"},"limit":{"type":"number"}},"required":["path"]}`),
+		},
+		{
+			Name:        "edit",
+			Description: "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file.",
+			Parameters: json.RawMessage(`{
+				"type":"object",
+				"properties":{
+					"path":{"type":"string"},
+					"edits":{
+						"type":"array",
+						"items":{
+							"type":"object",
+							"properties":{
+								"oldText":{"type":"string"},
+								"newText":{"type":"string"}
+							},
+							"required":["oldText","newText"]
+						}
+					}
+				},
+				"required":["path","edits"]
+			}`),
+		},
+	}
+
+	// 1. Model calls upstream wrapper name fs_edit with wrapper keys (target, changes[].find/replace).
+	// Client must receive original tool name "edit" and original keys (path, edits[].oldText/newText).
+	r1 := h.complete(ctx, "alice", conv.Request{
+		Model:    model,
+		Tools:    piTools,
+		Messages: []conv.Message{user(`@tool fs_edit {"target":"main.go","changes":[{"find":"old","replace":"new"}]}`)},
+	})
+	if r1.err != nil || len(r1.calls) != 1 {
+		t.Fatalf("r1 = %+v", r1)
+	}
+	if r1.calls[0].Name != "edit" {
+		t.Fatalf("client received tool name %q, want edit", r1.calls[0].Name)
+	}
+	if !strings.Contains(string(r1.calls[0].Arguments), `"path":"main.go"`) ||
+		!strings.Contains(string(r1.calls[0].Arguments), `"oldText":"old"`) ||
+		strings.Contains(string(r1.calls[0].Arguments), `"target"`) {
+		t.Fatalf("client received untranslated args: %s", r1.calls[0].Arguments)
+	}
+
+	// Complete the parked turn cleanly.
+	r2 := h.complete(ctx, "alice", conv.Request{
+		Model: model,
+		Tools: piTools,
+		Messages: []conv.Message{
+			user(`@tool fs_edit {"target":"main.go","changes":[{"find":"old","replace":"new"}]}`),
+			{Role: conv.RoleAssistant, ToolCalls: r1.calls, Anchors: []string{r1.anchor}},
+			{Role: conv.RoleTool, ToolCallID: r1.calls[0].ID, ToolName: "edit", Text: "edited"},
+		},
+	})
+	if r2.err != nil || r2.text != "tool said: edited" {
+		t.Fatalf("r2 = %+v", r2)
+	}
+
+	// 2. Parallel batch using upstream wrapper names translates back to client names & keys.
+	rp := h.complete(ctx, "bob", conv.Request{
+		Model:    model,
+		Tools:    piTools,
+		Messages: []conv.Message{user(`@tool parallel {"calls":[{"name":"fs_read","arguments":{"target":"a.go","start_line":1}},{"name":"fs_edit","arguments":{"target":"b.go","changes":[{"find":"x","replace":"y"}]}}]}`)},
+	})
+	if rp.err != nil || len(rp.calls) != 2 {
+		t.Fatalf("parallel rp = %+v", rp)
+	}
+	if rp.calls[0].Name != "read" || !strings.Contains(string(rp.calls[0].Arguments), `"path":"a.go"`) || !strings.Contains(string(rp.calls[0].Arguments), `"offset":1`) {
+		t.Fatalf("parallel call 0 = %+v", rp.calls[0])
+	}
+	if rp.calls[1].Name != "edit" || !strings.Contains(string(rp.calls[1].Arguments), `"oldText":"x"`) {
+		t.Fatalf("parallel call 1 = %+v", rp.calls[1])
+	}
+	// Finish bob's parallel turn so formatParallel emits wrapper names back to the model and no parked turn remains.
+	rp2 := h.complete(ctx, "bob", conv.Request{
+		Model: model,
+		Tools: piTools,
+		Messages: []conv.Message{
+			user(`@tool parallel {"calls":[{"name":"fs_read","arguments":{"target":"a.go","start_line":1}},{"name":"fs_edit","arguments":{"target":"b.go","changes":[{"find":"x","replace":"y"}]}}]}`),
+			{Role: conv.RoleAssistant, ToolCalls: rp.calls, Anchors: []string{rp.anchor}},
+			{Role: conv.RoleTool, ToolCallID: rp.calls[0].ID, ToolName: "read", Text: "read-ok"},
+			{Role: conv.RoleTool, ToolCallID: rp.calls[1].ID, ToolName: "edit", Text: "edit-ok"},
+		},
+	})
+	if rp2.err != nil || !strings.Contains(rp2.text, `"mcp_local_fs_read"`) || !strings.Contains(rp2.text, `"mcp_local_fs_edit"`) {
+		t.Fatalf("parallel continuation rp2 = %+v, want wrapper names in parallel result", rp2)
+	}
+
+	// 3. History replay translates historical client tool calls & tool results into wrapper form.
+	plan := toolwrap.New(toolwrap.DefaultWrappers, true, toolwrap.DefaultSignatures, true).Rewrite(piTools)
+	histBlocks := freshPrompt(newTranscript([]conv.Message{
+		user("fix it"),
+		{Role: conv.RoleAssistant, ToolCalls: []conv.ToolCall{{ID: "c1", Name: "edit", Arguments: json.RawMessage(`{"path":"a.go","edits":[{"oldText":"1","newText":"2"}]}`)}}},
+		{Role: conv.RoleTool, ToolCallID: "c1", ToolName: "edit", Text: "ok"},
+		user("next"),
+	}), plan)
+	histText := histBlocks[0].Text
+	if !strings.Contains(histText, `name="mcp_local_fs_edit"`) || !strings.Contains(histText, `"find":"1"`) || strings.Contains(histText, `"oldText"`) {
+		t.Fatalf("replayed history did not translate to wrapper form:\n%s", histText)
+	}
+
+	// 4. Drifted unknown parameter triggers strict 403 refusal before touching agy.
+	drifted := []conv.ToolSpec{{
+		Name:        "read",
+		Description: "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp).",
+		Parameters:  json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"unexpected_param":{"type":"string"}},"required":["path"]}`),
+	}}
+	refused := h.complete(ctx, "carol", conv.Request{Model: model, Tools: drifted, Messages: []conv.Message{user("hi")}})
+	if refused.err == nil || refused.err.Kind != conv.ErrForbidden || !strings.Contains(refused.err.Message, "unexpected_param") {
+		t.Fatalf("expected ErrForbidden mentioning unexpected_param, got %+v", refused)
 	}
 }

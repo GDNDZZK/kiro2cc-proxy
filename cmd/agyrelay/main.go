@@ -176,6 +176,10 @@ func runServe(args []string) error {
 		HarnessSignatures:    settings.HarnessSignatures,
 		RefuseLowToolCount:   settings.RefuseLowToolCount,
 		MinTools:             settings.MinTools,
+		WrapHarnessTools:     settings.WrapHarnessTools,
+		RefuseHarnessTools:   settings.RefuseHarnessTools,
+		ToolWrappers:         settings.ToolWrappers,
+		ToolSignatures:       settings.ToolSignatures,
 		Log:                  log.With("component", "gateway"),
 	})
 	if err != nil {

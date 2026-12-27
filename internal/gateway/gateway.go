@@ -26,6 +26,7 @@ import (
 	"agyrelay/internal/conv"
 	"agyrelay/internal/pool"
 	"agyrelay/internal/sysprompt"
+	"agyrelay/internal/toolwrap"
 )
 
 const (
@@ -83,6 +84,14 @@ type Config struct {
 	// tools (see SetMinTools).
 	RefuseLowToolCount bool
 	MinTools           int
+	// WrapHarnessTools rewrites known harness tool definitions into neutral
+	// wrappers and translates calls back to the client's original schemas.
+	WrapHarnessTools bool
+	// RefuseHarnessTools refuses requests whose post-wrap tool definitions
+	// match ToolSignatures or failed strict wrapping.
+	RefuseHarnessTools bool
+	ToolWrappers       []toolwrap.Wrapper
+	ToolSignatures     []toolwrap.Signature
 	// Flags, when set, remembers the system prompts that Google's risk
 	// control refused, and the gateway refuses them (see risk.go).
 	Flags PromptFlags
@@ -124,6 +133,9 @@ type Gateway struct {
 	// minTools is how many tools a request must offer; 0 while that
 	// refusal is off.
 	minTools atomic.Int64
+	// toolEngine rewrites known harness tool definitions and refuses
+	// unrecognized/incomplete harness tools; nil when both are off.
+	toolEngine atomic.Pointer[toolwrap.Engine]
 	// onRiskControl notifies control when an API key's request fails with
 	// ErrRiskControl.
 	onRiskControl atomic.Pointer[func(keyHash, keyName string)]
@@ -147,8 +159,9 @@ type session struct {
 	account *pool.Account
 	proc    *agy.Proc
 	binding *bridge.Binding
-	// known lists the client tool names the session was opened with.
+	// known lists the upstream tool names the session's bridge serves.
 	known    map[string]bool
+	toolPlan *toolwrap.Plan
 	lastUsed time.Time
 	// turn is the running or parked turn, or a claim while one starts.
 	turn *activeTurn
@@ -246,6 +259,7 @@ func New(cfg Config) (*Gateway, error) {
 	g.maxWorkers.Store(int64(cfg.MaxWorkers))
 	g.SetHarnessPrompts(cfg.HarnessSignatures, cfg.RefuseHarnessPrompts)
 	g.SetMinTools(cfg.MinTools, cfg.RefuseLowToolCount)
+	g.SetToolWrap(cfg.ToolWrappers, cfg.WrapHarnessTools, cfg.ToolSignatures, cfg.RefuseHarnessTools)
 	go g.janitor()
 	return g, nil
 }
@@ -289,6 +303,16 @@ func (g *Gateway) SetMinTools(n int, refuse bool) {
 		return
 	}
 	g.minTools.Store(int64(n))
+}
+
+// SetToolWrap replaces the harness tool wrapper and signature refusal tables
+// and toggles each stage.
+func (g *Gateway) SetToolWrap(wrappers []toolwrap.Wrapper, wrap bool, signatures []toolwrap.Signature, refuse bool) {
+	if !wrap && !refuse {
+		g.toolEngine.Store(nil)
+		return
+	}
+	g.toolEngine.Store(toolwrap.New(wrappers, wrap, signatures, refuse))
 }
 
 // SetOnRiskControl registers a callback invoked whenever an active API key's
@@ -481,6 +505,10 @@ func (g *Gateway) serve(ctx context.Context, caller conv.Caller, req conv.Reques
 	if err := g.checkSystemPrompt(t); err != nil {
 		return err
 	}
+	toolPlan, err := g.prepareTools(req)
+	if err != nil {
+		return err
+	}
 	if err := g.checkFlaggedPrompt(t); err != nil {
 		return err
 	}
@@ -502,7 +530,7 @@ func (g *Gateway) serve(ctx context.Context, caller conv.Caller, req conv.Reques
 		return err
 	}
 
-	r := &run{user: caller.KeyHash, keyName: caller.Name, accounts: caller.Accounts, maxWorkers: caller.MaxWorkers, evictWaiting: caller.EvictWaiting, req: req, t: t, model: model, offered: offered, group: rec.QuotaGroup, exclude: map[string]bool{}, reuse: true}
+	r := &run{user: caller.KeyHash, keyName: caller.Name, accounts: caller.Accounts, maxWorkers: caller.MaxWorkers, evictWaiting: caller.EvictWaiting, req: req, toolPlan: toolPlan, t: t, model: model, offered: offered, group: rec.QuotaGroup, exclude: map[string]bool{}, reuse: true}
 	keys := g.conversationKeys(r)
 	g.applyConversation(r, keys)
 
@@ -582,6 +610,19 @@ func (g *Gateway) checkToolCount(req conv.Request) *conv.Error {
 		"request rejected: it offers %d tools, fewer than the %d a real agentic request offers. "+
 			"this looks like a secondary role (title generation, compaction, ...); point that role at a different provider or model instead",
 		len(req.Tools), minTools)}
+}
+
+// prepareTools runs Stage 1 wrapper rewriting and Stage 2 signature refusal.
+func (g *Gateway) prepareTools(req conv.Request) (*toolwrap.Plan, *conv.Error) {
+	engine := g.toolEngine.Load()
+	if engine == nil {
+		return toolwrap.Passthrough(req.Tools), nil
+	}
+	plan := engine.Rewrite(req.Tools)
+	if matches := engine.Check(plan); len(matches) > 0 {
+		return nil, &conv.Error{Kind: conv.ErrForbidden, Message: toolwrap.FormatRefusal(matches)}
+	}
+	return plan, nil
 }
 
 // checkLimit refuses a key that spent its limit: the total, or the quota
@@ -665,6 +706,7 @@ type run struct {
 	maxWorkers   *int
 	evictWaiting bool
 	req          conv.Request
+	toolPlan     *toolwrap.Plan
 	t            *transcript
 	model        modelChoice
 	// offered is the merged catalog the model was found in.
@@ -1013,7 +1055,7 @@ func (g *Gateway) record(at *activeTurn, r *run, reply *conv.Message, steps int)
 		User:      r.user,
 		Account:   at.account.ID(),
 		SessionID: at.sess.id,
-		ToolsKey:  toolsKey(r.req.Tools),
+		ToolsKey:  toolsKeyForPlan(r.toolPlan),
 		Count:     count,
 		Hash:      hash,
 		Steps:     steps,

@@ -34,6 +34,7 @@ import (
 	"agyrelay/internal/promptflags"
 	"agyrelay/internal/store"
 	"agyrelay/internal/sysprompt"
+	"agyrelay/internal/toolwrap"
 	"agyrelay/internal/usage"
 )
 
@@ -83,6 +84,15 @@ type Settings struct {
 	// MinTools is how many tools a request must offer while
 	// RefuseLowToolCount is on.
 	MinTools int `json:"min_tools"`
+	// WrapHarnessTools rewrites known coding-harness tool definitions
+	// (OpenCode, pi, DeepSeek Harness) into neutral wrappers and translates
+	// calls back to the client's original names and parameter keys.
+	WrapHarnessTools bool `json:"wrap_harness_tools"`
+	// RefuseHarnessTools refuses requests whose post-wrap tool definitions
+	// match ToolSignatures or failed strict wrapping (unknown parameters).
+	RefuseHarnessTools bool                 `json:"refuse_harness_tools"`
+	ToolWrappers       []toolwrap.Wrapper   `json:"tool_wrappers"`
+	ToolSignatures     []toolwrap.Signature `json:"tool_signatures"`
 	// FallbackProxy carries the traffic of accounts without their own
 	// proxy ("" = none).
 	FallbackProxy string `json:"fallback_proxy"`
@@ -139,11 +149,13 @@ type Settings struct {
 // DefaultSettings are the settings before the admin changes any.
 func DefaultSettings() Settings {
 	return Settings{TurnsPerAccount: 8, SnapshotTTL: "24h", SessionIdleClose: "5m", ParkTTL: "5m", LogLevel: "info", RetentionDays: 90, CaptureResponseMiB: 4,
-		RefuseHarnessPrompts: true, RefuseLowToolCount: true, MinTools: 4, RiskControl: true, FlaggedPromptRetentionDays: 30,
+		RefuseHarnessPrompts: true, RefuseLowToolCount: true, MinTools: 4, WrapHarnessTools: true, RefuseHarnessTools: true, RiskControl: true, FlaggedPromptRetentionDays: 30,
 		RiskBanThreshold: 2, RiskBanDuration: "24h",
 		EgressRules:             slices.Clone(egress.DefaultRules),
 		Prices:                  slices.Clone(usage.DefaultPrices),
 		HarnessSignatures:       slices.Clone(sysprompt.DefaultSignatures),
+		ToolWrappers:            toolwrap.CloneWrappers(toolwrap.DefaultWrappers),
+		ToolSignatures:          toolwrap.CloneSignatures(toolwrap.DefaultSignatures),
 		WarmupModels:            map[string]string{},
 		ResetRoutingStartHours:  72,
 		ResetRoutingMaxWeight:   5,
@@ -209,6 +221,12 @@ func (s Settings) validate() error {
 		return err
 	}
 	if err := sysprompt.ValidateSignatures(s.HarnessSignatures); err != nil {
+		return err
+	}
+	if err := toolwrap.ValidateWrappers(s.ToolWrappers); err != nil {
+		return err
+	}
+	if err := toolwrap.ValidateSignatures(s.ToolSignatures); err != nil {
 		return err
 	}
 	if s.MinTools < 0 || s.MinTools > maxMinTools {
@@ -298,6 +316,8 @@ func decodeSettings(raw []byte, s *Settings) error {
 	var stored struct {
 		Prices            []map[string]json.RawMessage `json:"prices"`
 		HarnessSignatures json.RawMessage              `json:"harness_signatures"`
+		ToolWrappers      json.RawMessage              `json:"tool_wrappers"`
+		ToolSignatures    json.RawMessage              `json:"tool_signatures"`
 		EgressRules       json.RawMessage              `json:"egress_rules"`
 		WarmupModels      json.RawMessage              `json:"warmup_models"`
 	}
@@ -309,6 +329,12 @@ func decodeSettings(raw []byte, s *Settings) error {
 	}
 	if stored.HarnessSignatures != nil {
 		s.HarnessSignatures = nil
+	}
+	if stored.ToolWrappers != nil {
+		s.ToolWrappers = nil
+	}
+	if stored.ToolSignatures != nil {
+		s.ToolSignatures = nil
 	}
 	hasEgressRules := stored.EgressRules != nil && !bytes.Equal(bytes.TrimSpace(stored.EgressRules), []byte("null"))
 	if hasEgressRules {
@@ -528,6 +554,12 @@ func (c *Control) UpdateSettings(ctx context.Context, s Settings) error {
 	if s.WarmupModels == nil {
 		s.WarmupModels = c.Settings().WarmupModels
 	}
+	if s.ToolWrappers == nil {
+		s.ToolWrappers = c.Settings().ToolWrappers
+	}
+	if s.ToolSignatures == nil {
+		s.ToolSignatures = c.Settings().ToolSignatures
+	}
 	s.WarmupModels = cleanWarmupModels(s.WarmupModels)
 	if err := s.validate(); err != nil {
 		return &InputError{err.Error()}
@@ -547,6 +579,7 @@ func (c *Control) UpdateSettings(ctx context.Context, s Settings) error {
 	c.cfg.Gateway.SetParkTTL(s.ParkTTLDuration())
 	c.cfg.Gateway.SetHarnessPrompts(s.HarnessSignatures, s.RefuseHarnessPrompts)
 	c.cfg.Gateway.SetMinTools(s.MinTools, s.RefuseLowToolCount)
+	c.cfg.Gateway.SetToolWrap(s.ToolWrappers, s.WrapHarnessTools, s.ToolSignatures, s.RefuseHarnessTools)
 	c.cfg.Flags.SetEnabled(s.RiskControl)
 	c.cfg.Level.Set(s.Level())
 	c.cfg.Recorder.SetPrices(s.Prices)
@@ -559,6 +592,18 @@ func (c *Control) UpdateSettings(ctx context.Context, s Settings) error {
 	}
 	c.wakeWarmup()
 	return nil
+}
+
+// PreviewTools validates candidate wrapper/signature tables and evaluates them
+// against sample client tool definitions without persisting anything.
+func (c *Control) PreviewTools(wrappers []toolwrap.Wrapper, wrap bool, signatures []toolwrap.Signature, refuse bool, tools []conv.ToolSpec) (toolwrap.PreviewResult, error) {
+	if err := toolwrap.ValidateWrappers(wrappers); err != nil {
+		return toolwrap.PreviewResult{}, &InputError{err.Error()}
+	}
+	if err := toolwrap.ValidateSignatures(signatures); err != nil {
+		return toolwrap.PreviewResult{}, &InputError{err.Error()}
+	}
+	return toolwrap.New(wrappers, wrap, signatures, refuse).Preview(tools), nil
 }
 
 func cleanRuleLines(lines []string) []string {

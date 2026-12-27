@@ -11,6 +11,7 @@ import (
 
 	"agyrelay/internal/agy"
 	"agyrelay/internal/conv"
+	"agyrelay/internal/toolwrap"
 )
 
 // A transcript is the client's request split into what the planner needs:
@@ -102,6 +103,14 @@ func hashString(s string) string {
 // schemas may drift without invalidating an existing session. Length-prefixing
 // keeps the encoding unambiguous even for tool names containing NUL or punctuation.
 func toolsKey(tools []conv.ToolSpec) string {
+	return toolsKeyForPlan(toolwrap.Passthrough(tools))
+}
+
+func toolsKeyForPlan(plan *toolwrap.Plan) string {
+	var tools []conv.ToolSpec
+	if plan != nil {
+		tools = plan.Upstream
+	}
 	names := allowedToolNames(tools)
 	slices.Sort(names)
 	names = slices.Compact(names)
@@ -110,6 +119,9 @@ func toolsKey(tools []conv.ToolSpec) string {
 	writeLenPrefixed(&b, profile)
 	for _, name := range names {
 		writeLenPrefixed(&b, name)
+	}
+	if plan != nil && plan.Key != "" {
+		writeLenPrefixed(&b, plan.Key)
 	}
 	return hashString(b.String())
 }
@@ -135,7 +147,7 @@ const (
 
 // renderMessage writes one message as transcript text. Media attachments are
 // numbered from mediaBase+1, or replaced by a placeholder when mediaBase < 0.
-func renderMessage(m conv.Message, mediaBase int) string {
+func renderMessage(m conv.Message, mediaBase int, plan *toolwrap.Plan) string {
 	var refs []string
 	for i, media := range m.Media {
 		if mediaBase < 0 {
@@ -157,14 +169,15 @@ func renderMessage(m conv.Message, mediaBase int) string {
 		}
 		return "<system>\n" + content + "\n</system>"
 	case conv.RoleTool:
-		return fmt.Sprintf("<tool-result name=%q id=%q>\n%s\n</tool-result>", modelToolName(m.ToolName), m.ToolCallID, content)
+		return fmt.Sprintf("<tool-result name=%q id=%q>\n%s\n</tool-result>", modelToolName(plan.ToUpstreamName(m.ToolName)), m.ToolCallID, content)
 	case conv.RoleAssistant:
 		var parts []string
 		if text := strings.TrimSpace(m.Text); text != "" {
 			parts = append(parts, "<assistant>\n"+text+"\n</assistant>")
 		}
 		for _, call := range m.ToolCalls {
-			parts = append(parts, fmt.Sprintf("<assistant-tool-call name=%q id=%q>\n%s\n</assistant-tool-call>", modelToolName(call.Name), call.ID, canonicalJSON(withToolSummary(call.Arguments))))
+			upName, upArgs := plan.ToUpstream(call.Name, call.Arguments)
+			parts = append(parts, fmt.Sprintf("<assistant-tool-call name=%q id=%q>\n%s\n</assistant-tool-call>", modelToolName(upName), call.ID, canonicalJSON(withToolSummary(upArgs))))
 		}
 		return strings.Join(parts, "\n\n")
 	}
@@ -218,11 +231,11 @@ func nonEmpty(values []string) []string {
 // the patched agy keeps a whole USER_INPUT (6 MB arrived intact), and a
 // conversation over the model's window fails with context_length_exceeded,
 // on which clients compact, instead of silently losing its oldest part.
-func renderHistory(messages []conv.Message) (string, []conv.Media) {
+func renderHistory(messages []conv.Message, plan *toolwrap.Plan) (string, []conv.Media) {
 	rendered := make([]string, 0, len(messages))
 	var media []conv.Media
 	for _, m := range messages {
-		if text := renderMessage(m, len(media)); text != "" {
+		if text := renderMessage(m, len(media), plan); text != "" {
 			rendered = append(rendered, text)
 		}
 		media = append(media, m.Media...)
@@ -247,10 +260,10 @@ func newestInput(body []conv.Message) int {
 // newest user input verbatim. Media attachments come with it, the history's
 // first and then the newest input's. The leading system messages travel in
 // agy's system prompt (sessionSpec).
-func freshPrompt(t *transcript) []agy.ContentBlock {
+func freshPrompt(t *transcript, plan *toolwrap.Plan) []agy.ContentBlock {
 	body := t.body
 	inputStart := newestInput(body)
-	history, media := renderHistory(body[:inputStart])
+	history, media := renderHistory(body[:inputStart], plan)
 	live := continuationPrompt
 	if inputStart < len(body) {
 		input := body[inputStart]
@@ -270,7 +283,7 @@ func freshPrompt(t *transcript) []agy.ContentBlock {
 
 // deltaPromptBlocks is the input for a warm session: plain user text when
 // only user messages were added, else a transcript delta resource.
-func deltaPromptBlocks(delta []conv.Message) []agy.ContentBlock {
+func deltaPromptBlocks(delta []conv.Message, plan *toolwrap.Plan) []agy.ContentBlock {
 	onlyUsers := true
 	for _, m := range delta {
 		if m.Role != conv.RoleUser {
@@ -296,7 +309,7 @@ func deltaPromptBlocks(delta []conv.Message) []agy.ContentBlock {
 	var parts []string
 	var media []conv.Media
 	for _, m := range delta {
-		if text := renderMessage(m, len(media)); text != "" {
+		if text := renderMessage(m, len(media), plan); text != "" {
 			parts = append(parts, text)
 		}
 		media = append(media, m.Media...)
@@ -326,7 +339,7 @@ func toolResultText(result conv.Message, sysNotes []conv.Message) string {
 	text := result.Text
 	var notes []string
 	for _, m := range sysNotes {
-		if rendered := renderMessage(m, -1); rendered != "" {
+		if rendered := renderMessage(m, -1, nil); rendered != "" {
 			notes = append(notes, rendered)
 		}
 	}

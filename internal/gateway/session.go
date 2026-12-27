@@ -81,7 +81,7 @@ func (g *Gateway) start(ctx context.Context, r *run) (*activeTurn, *attemptFailu
 			failure.sessionID = snap.SessionID
 			return nil, failure
 		}
-		if snap.ToolsKey != toolsKey(r.req.Tools) {
+		if snap.ToolsKey != toolsKeyForPlan(r.toolPlan) {
 			// A new session on the same account: only a failure moves a
 			// conversation to another.
 			r.pin = snap.Account
@@ -206,7 +206,7 @@ func (g *Gateway) tryContinue(ctx context.Context, snap snapshot, r *run) *activ
 	g.movedPast(snap.Account, snap.SessionID)
 	sysNotes, steer := splitTrailing(trailing)
 	if len(steer) > 0 {
-		if err := at.turn.Steer(ctx, deltaPromptBlocks(steer)); err != nil {
+		if err := at.turn.Steer(ctx, deltaPromptBlocks(steer, r.toolPlan)); err != nil {
 			if ctx.Err() == nil {
 				g.mu.Lock()
 				at.steerErr = err
@@ -264,7 +264,7 @@ func (g *Gateway) startWarm(ctx context.Context, snap snapshot, account *pool.Ac
 		g.releaseClaim(at)
 		return nil, err
 	}
-	g.launch(at, account, r, slug, tier, deltaPromptBlocks(r.t.body[snap.Count:]), snap.Steps)
+	g.launch(at, account, r, slug, tier, deltaPromptBlocks(r.t.body[snap.Count:], r.toolPlan), snap.Steps)
 	return at, nil
 }
 
@@ -392,6 +392,9 @@ func (g *Gateway) claimSession(ctx context.Context, snap snapshot, account *pool
 		g.mu.Unlock()
 		g.closeEvicted(evicted)
 		if live {
+			g.mu.Lock()
+			sess.toolPlan = r.toolPlan
+			g.mu.Unlock()
 			return at, nil
 		}
 		if err := g.reopen(ctx, sess, r); err != nil {
@@ -411,7 +414,7 @@ func (g *Gateway) reopen(ctx context.Context, sess *session, r *run) error {
 	if _, err := os.Stat(sess.account.ConversationStore(sess.id)); err != nil {
 		return newAccountError("the conversation's session was lost on its account", true, fmt.Errorf("conversation store: %w", err))
 	}
-	tools := r.req.Tools
+	tools := r.toolPlan.Upstream
 	proc, err := sess.account.Proc(ctx, profileFor(tools))
 	if err != nil {
 		return err
@@ -429,7 +432,7 @@ func (g *Gateway) reopen(ctx context.Context, sess *session, r *run) error {
 	if sess.binding != nil {
 		sess.binding.Close()
 	}
-	sess.proc, sess.binding, sess.known = proc, binding, toolNames(tools)
+	sess.proc, sess.binding, sess.known, sess.toolPlan = proc, binding, toolNames(tools), r.toolPlan
 	g.mu.Unlock()
 	return nil
 }
@@ -536,7 +539,7 @@ func (g *Gateway) startFresh(ctx context.Context, r *run, reason ReplayReason) (
 				g.releaseClaim(at)
 				return nil, g.cancelledOn(account.ID(), at.sess.id)
 			}
-			g.launch(at, account, r, slug, tier, freshPrompt(r.t), 0)
+			g.launch(at, account, r, slug, tier, freshPrompt(r.t, r.toolPlan), 0)
 			return at, nil
 		}
 		account.Release()
@@ -679,13 +682,14 @@ func (g *Gateway) openSession(ctx context.Context, r *run, account *pool.Account
 	}
 	g.closeEvicted(evicted)
 
-	proc, err := account.Proc(ctx, profileFor(r.req.Tools))
+	upstream := r.toolPlan.Upstream
+	proc, err := account.Proc(ctx, profileFor(upstream))
 	if err != nil {
 		g.releaseBusy(r.user)
 		return nil, err
 	}
-	sess := &session{user: r.user, account: account, proc: proc, known: toolNames(r.req.Tools)}
-	binding, err := g.bridge.Bind(bridgeTools(r.req.Tools), sessionTools{g: g, sess: sess})
+	sess := &session{user: r.user, account: account, proc: proc, known: toolNames(upstream), toolPlan: r.toolPlan}
+	binding, err := g.bridge.Bind(bridgeTools(upstream), sessionTools{g: g, sess: sess})
 	if err != nil {
 		g.releaseBusy(r.user)
 		return nil, err
@@ -991,7 +995,7 @@ func sessionSpec(account *pool.Account, binding *bridge.Binding, r *run) agy.Ses
 			URL:     binding.URL(),
 			Headers: []agy.HTTPHeader{{Name: bridge.TokenHeader, Value: binding.Token()}},
 		}},
-		AllowedTools: allowedToolNames(r.req.Tools),
+		AllowedTools: allowedToolNames(r.toolPlan.Upstream),
 		SystemAppend: appendedPrompt(r.t.system),
 	}
 }

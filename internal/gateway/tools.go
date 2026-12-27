@@ -273,7 +273,11 @@ func formatParallel(calls []*pendingCall, results []bridge.Result) bridge.Result
 			media = append(media, item)
 			blocks = append(blocks, parallelBlock{Type: "media", Index: len(media), MimeType: item.MimeType})
 		}
-		entries[i] = parallelEntry{CallID: call.id, Name: agy.ModelToolName(call.name), IsError: r.IsError, Content: blocks}
+		upName := call.upstreamName
+		if upName == "" {
+			upName = call.name
+		}
+		entries[i] = parallelEntry{CallID: call.id, Name: agy.ModelToolName(upName), IsError: r.IsError, Content: blocks}
 		isError = isError || r.IsError
 	}
 	text, _ := json.MarshalIndent(map[string]any{"results": entries}, "", "  ")
