@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"agyrelay/internal/agy"
@@ -98,12 +99,26 @@ func hashString(s string) string {
 }
 
 // toolsKey identifies the tool set and profile contract; descriptions and
-// schemas may drift without invalidating an existing session.
+// schemas may drift without invalidating an existing session. Length-prefixing
+// keeps the encoding unambiguous even for tool names containing NUL or punctuation.
 func toolsKey(tools []conv.ToolSpec) string {
 	names := allowedToolNames(tools)
 	slices.Sort(names)
 	names = slices.Compact(names)
-	return hashString(profileFor(tools).Content + "\x00" + strings.Join(names, "\x00"))
+	profile := profileFor(tools).Content
+	var b strings.Builder
+	writeLenPrefixed(&b, profile)
+	for _, name := range names {
+		writeLenPrefixed(&b, name)
+	}
+	return hashString(b.String())
+}
+
+func writeLenPrefixed(b *strings.Builder, s string) {
+	b.WriteString(strconv.Itoa(len(s)))
+	b.WriteByte(':')
+	b.WriteString(s)
+	b.WriteByte(';')
 }
 
 // --- prompt rendering ---------------------------------------------------------

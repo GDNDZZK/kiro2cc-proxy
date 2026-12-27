@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -651,5 +652,123 @@ func TestOnServerRequestPermission(t *testing.T) {
 	raw, _ := json.Marshal(malformed)
 	if !strings.Contains(string(raw), `"cancelled"`) {
 		t.Fatalf("malformed permission request outcome = %s, want cancelled", raw)
+	}
+}
+
+func TestAbandonedReopenCloseDoesNotWipeRetryPermissions(t *testing.T) {
+	c2sR, c2sW := io.Pipe()
+	s2cR, s2cW := io.Pipe()
+	t.Cleanup(func() {
+		_ = c2sW.Close()
+		_ = c2sR.Close()
+		_ = s2cW.Close()
+		_ = s2cR.Close()
+	})
+
+	p := &Proc{
+		log:          slog.New(slog.DiscardHandler),
+		canResume:    true,
+		done:         make(chan struct{}),
+		listeners:    map[string]func(json.RawMessage){},
+		suppressed:   map[string]bool{},
+		live:         map[string]bool{},
+		allowedTools: map[string]map[string]bool{},
+		reopening:    map[string]int{},
+		sessionGen:   map[string]uint64{},
+		closing:      map[string]chan struct{}{},
+	}
+	p.rpc = newRPCConn(c2sW, rpcHandlers{
+		onRequest: p.onServerRequest,
+		onNotify:  p.onNotification,
+	})
+	go func() {
+		_ = p.rpc.readLoop(s2cR)
+	}()
+
+	type rpcReq struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+	}
+	reqs := make(chan rpcReq, 8)
+	go func() {
+		sc := bufio.NewScanner(c2sR)
+		for sc.Scan() {
+			var req rpcReq
+			if err := json.Unmarshal(sc.Bytes(), &req); err == nil {
+				reqs <- req
+			}
+		}
+	}()
+	reply := func(id json.RawMessage) {
+		t.Helper()
+		if _, err := fmt.Fprintf(s2cW, `{"jsonrpc":"2.0","id":%s,"result":{}}`+"\n", id); err != nil {
+			t.Fatalf("write reply: %v", err)
+		}
+	}
+
+	// 1. Start Reopen A and cancel it before the server answers.
+	ctxA, cancelA := context.WithCancel(context.Background())
+	errChA := make(chan error, 1)
+	go func() {
+		errChA <- p.ReopenSession(ctxA, "sess-1", SessionSpec{Cwd: "/tmp", AllowedTools: []string{"alpha"}})
+	}()
+	reqA := <-reqs
+	if reqA.Method != "session/resume" {
+		t.Fatalf("reqA method = %q, want session/resume", reqA.Method)
+	}
+	cancelA()
+	if err := <-errChA; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Reopen A err = %v, want context.Canceled", err)
+	}
+
+	// 2. Late answer for A triggers abandoned session/close; hold the close in flight.
+	reply(reqA.ID)
+	reqClose := <-reqs
+	if reqClose.Method != "session/close" {
+		t.Fatalf("reqClose method = %q, want session/close", reqClose.Method)
+	}
+
+	// 3. Start Reopen B while A's session/close is still in flight; B must wait
+	// for A's close to complete rather than racing on the wire or having its
+	// live/allowedTools wiped by A's close completion.
+	errChB := make(chan error, 1)
+	go func() {
+		errChB <- p.ReopenSession(context.Background(), "sess-1", SessionSpec{Cwd: "/tmp", AllowedTools: []string{"beta"}})
+	}()
+	select {
+	case unexpected := <-reqs:
+		t.Fatalf("Reopen B sent %q while abandoned session/close was still in flight", unexpected.Method)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// 4. Finish A's close; B now sends session/resume and completes.
+	reply(reqClose.ID)
+	reqB := <-reqs
+	if reqB.Method != "session/resume" {
+		t.Fatalf("reqB method = %q, want session/resume", reqB.Method)
+	}
+	reply(reqB.ID)
+	if err := <-errChB; err != nil {
+		t.Fatalf("Reopen B err = %v", err)
+	}
+
+	if !p.HasSession("sess-1") {
+		t.Fatal("sess-1 lost from live map after abandoned close")
+	}
+	params, _ := json.Marshal(map[string]any{
+		"sessionId": "sess-1",
+		"toolCall":  map[string]any{"name": ModelToolName("beta")},
+		"options": []permissionOption{
+			{OptionID: "allow-1", Kind: "allow_once"},
+			{OptionID: "deny-1", Kind: "reject_once"},
+		},
+	})
+	resp, err := p.onServerRequest("session/request_permission", params)
+	if err != nil {
+		t.Fatalf("permission check error: %v", err)
+	}
+	got, _ := json.Marshal(resp)
+	if !strings.Contains(string(got), `"allow-1"`) {
+		t.Fatalf("Reopen B tool permission = %s, want allow-1", got)
 	}
 }

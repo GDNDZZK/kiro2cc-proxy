@@ -153,6 +153,10 @@ func (p *Proc) CloseSession(ctx context.Context, sessionID string) error {
 	defer cancel()
 	err := p.call(ctx, "session/close", map[string]string{"sessionId": sessionID}, nil)
 	p.mu.Lock()
+	if p.sessionGen == nil {
+		p.sessionGen = map[string]uint64{}
+	}
+	p.sessionGen[sessionID]++
 	delete(p.live, sessionID)
 	delete(p.allowedTools, sessionID)
 	p.lastActive = time.Now()

@@ -36,6 +36,8 @@ var defaultAgentTools = map[string]bool{
 	"search_web":     true,
 	"ask_question":   true,
 	"generate_image": true,
+	"update_steps":   true,
+	"run_workflow":   true,
 }
 
 // CallError is a generation call that failed: Google refused it, or it

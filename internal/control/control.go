@@ -891,8 +891,9 @@ func (c *Control) SetAccountRouting(ctx context.Context, id string, priority int
 		return store.ErrNotFound
 	}
 	models = cleanStrings(models)
+	existing := account.AllowedModels()
 	for _, m := range models {
-		if conv.IsExcludedModel(m) {
+		if conv.IsExcludedModel(m) && !slices.Contains(existing, m) {
 			return &InputError{fmt.Sprintf("model %q cannot be routed", m)}
 		}
 	}

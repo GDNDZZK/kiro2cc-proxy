@@ -18,10 +18,10 @@ import (
 //     <gemini-dir>/config/agents/NAME.md for the whole process;
 //   - excludeDefaultComponents drops agy's prompt sections and its file,
 //     shell, subagent, and scheduling tools;
-//   - _meta.antigravity.forceAllToolsEager=true eagerly exposes every tool on
-//     each session's MCP server without listing individual tools in the profile,
-//     and agy 1.5.32 isolates same-named HTTP MCP servers per session within one
-//     front process;
+//   - _meta.antigravity.eagerMcpServers=["local"] eagerly exposes every tool on
+//     each session's MCP server without listing mcpServers in the profile (a
+//     profile mcpServers entry would override it), and agy 1.5.32 isolates
+//     same-named HTTP MCP servers per session within one front process;
 //   - only Markdown agents and the list form of mcpServers are loaded.
 
 // BridgeServer is the MCP server name client tools are served under; agy

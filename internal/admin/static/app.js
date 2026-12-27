@@ -1380,7 +1380,11 @@ views.accounts = container => {
       list.append(h("label", { class: "check" }, box, h("span", { class: "mono" }, id)));
     };
     if (offered) {
+      const offeredIDs = new Set(offered.map(m => m.id));
       for (const m of offered) add(m.id, selected.includes(m.id));
+      for (const id of selected) {
+        if (!offeredIDs.has(id)) add(id, true);
+      }
       return {
         node: boxes.length ? list : h("p", { class: "muted" }, "—"),
         read: () => boxes.filter(b => b.checked).map(b => b.value),

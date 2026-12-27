@@ -656,6 +656,14 @@ func TestStartupSanitizesPersistedExcludedModels(t *testing.T) {
 	if p2.Account(onlyExcluded.ID()).AllowsModel("gemini-3.8-flash") {
 		t.Fatal("only-excluded account was unexpectedly widened to allow gemini-3.8-flash")
 	}
+	// Changing unrelated routing fields (priority) while preserving the legacy
+	// excluded-only allowlist must succeed without 400 or widening.
+	if err := reloaded.SetAccountRouting(ctx, onlyExcluded.ID(), 5, false, []string{"gemini-pro-orchestrator"}); err != nil {
+		t.Fatalf("updating priority with legacy excluded-only allowlist failed: %v", err)
+	}
+	if p2.Account(onlyExcluded.ID()).Priority() != 5 || p2.Account(onlyExcluded.ID()).AllowsModel("gemini-3.8-flash") {
+		t.Fatalf("after priority update: priority=%d allowsFlash=%v", p2.Account(onlyExcluded.ID()).Priority(), p2.Account(onlyExcluded.ID()).AllowsModel("gemini-3.8-flash"))
+	}
 	records, err := e.ctl.AccountRecords(ctx)
 	if err != nil {
 		t.Fatal(err)

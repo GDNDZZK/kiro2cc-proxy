@@ -152,8 +152,12 @@ type Proc struct {
 	allowedTools map[string]map[string]bool // sessionId → model tool name → allowed
 	// reopening counts the session/resume and session/load requests in
 	// flight per session id, abandoned ones included until agy resolves
-	// them.
-	reopening map[string]int
+	// them. sessionGen advances on each reopen/live/close transition and
+	// closing holds a channel while an abandoned session/close is in flight
+	// so a retry waits instead of racing with it.
+	reopening  map[string]int
+	sessionGen map[string]uint64
+	closing    map[string]chan struct{}
 	// lastActive is when the process was last handed to a caller, or last
 	// opened or closed a session; RetireIfIdle measures idleness from it.
 	lastActive time.Time
@@ -213,6 +217,8 @@ func StartProc(ctx context.Context, cfg ProcConfig) (*Proc, error) {
 		live:         map[string]bool{},
 		allowedTools: map[string]map[string]bool{},
 		reopening:    map[string]int{},
+		sessionGen:   map[string]uint64{},
+		closing:      map[string]chan struct{}{},
 	}
 	p.stderr.limit = stderrTailBytes
 	cmd.Stderr = &p.stderr
@@ -349,6 +355,10 @@ func (p *Proc) killWorker(sessionID string) bool {
 		return false
 	}
 	p.mu.Lock()
+	if p.sessionGen == nil {
+		p.sessionGen = map[string]uint64{}
+	}
+	p.sessionGen[sessionID]++
 	delete(p.live, sessionID)
 	delete(p.allowedTools, sessionID)
 	p.lastActive = time.Now()
@@ -416,13 +426,34 @@ func (p *Proc) ReopenSession(ctx context.Context, sessionID string, spec Session
 // when agy answers.
 //
 // If ctx ends first, agy may still open the session, and nobody is left to
-// use or close it; closeAbandonedReopen then closes it.
+// use or close it; closeAbandonedReopen then closes it. A later reopen waits
+// for any in-flight abandoned close of the same session to finish first so
+// the old close cannot race with or wipe the new session's live/permission
+// state.
 func (p *Proc) reopen(ctx context.Context, method, sessionID string, params any, allowedTools []string) error {
-	p.mu.Lock()
-	p.reopening[sessionID]++
-	p.mu.Unlock()
+	var gen uint64
+	for {
+		p.mu.Lock()
+		if done := p.closing[sessionID]; done != nil {
+			p.mu.Unlock()
+			select {
+			case <-done:
+				continue
+			case <-ctx.Done():
+				return fmt.Errorf("%s: %w", method, ctx.Err())
+			}
+		}
+		if p.sessionGen == nil {
+			p.sessionGen = map[string]uint64{}
+		}
+		p.sessionGen[sessionID]++
+		gen = p.sessionGen[sessionID]
+		p.reopening[sessionID]++
+		p.mu.Unlock()
+		break
+	}
 	abandoned, err := p.callLate(ctx, method, params, nil, func(_ json.RawMessage, answered bool) {
-		p.closeAbandonedReopen(sessionID, answered)
+		p.closeAbandonedReopen(sessionID, gen, answered)
 	})
 	if abandoned {
 		return err // closeAbandonedReopen ends the count
@@ -445,14 +476,24 @@ func (p *Proc) endReopen(sessionID string) {
 // closeAbandonedReopen is the end of an abandoned session/resume or
 // session/load. A session another reopen has opened, or still is opening,
 // is that request's now: closing it would pull it from under that caller.
-func (p *Proc) closeAbandonedReopen(sessionID string, answered bool) {
-	p.endReopen(sessionID)
+func (p *Proc) closeAbandonedReopen(sessionID string, gen uint64, answered bool) {
 	p.mu.Lock()
-	taken := p.live[sessionID] || p.reopening[sessionID] > 0
-	p.mu.Unlock()
-	if answered && !taken {
-		p.closeAbandoned(sessionID)
+	if p.reopening[sessionID]--; p.reopening[sessionID] == 0 {
+		delete(p.reopening, sessionID)
 	}
+	stale := p.sessionGen[sessionID] != gen || p.live[sessionID] || p.reopening[sessionID] > 0 || p.closing[sessionID] != nil
+	if !answered || stale {
+		p.mu.Unlock()
+		return
+	}
+	done := make(chan struct{})
+	if p.closing == nil {
+		p.closing = map[string]chan struct{}{}
+	}
+	p.closing[sessionID] = done
+	p.mu.Unlock()
+
+	p.closeAbandoned(sessionID, gen, done)
 }
 
 // closeAbandonedNew is the end of an abandoned session/new: the session id
@@ -468,12 +509,30 @@ func (p *Proc) closeAbandonedNew(result json.RawMessage, answered bool) {
 		p.log.Warn("abandoned session/new answered without a session id", "err", err)
 		return
 	}
-	p.closeAbandoned(created.SessionID)
+	p.closeAbandoned(created.SessionID, 0, nil)
 }
 
-func (p *Proc) closeAbandoned(sessionID string) {
+func (p *Proc) closeAbandoned(sessionID string, gen uint64, done chan struct{}) {
+	defer func() {
+		if done != nil {
+			p.mu.Lock()
+			delete(p.closing, sessionID)
+			p.mu.Unlock()
+			close(done)
+		}
+	}()
 	p.log.Info("closing a session its requester gave up on", "session", sessionID)
-	if err := p.CloseSession(context.Background(), sessionID); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), sessionOpTimeout)
+	defer cancel()
+	err := p.call(ctx, "session/close", map[string]string{"sessionId": sessionID}, nil)
+	p.mu.Lock()
+	if gen == 0 || p.sessionGen[sessionID] == gen {
+		delete(p.live, sessionID)
+		delete(p.allowedTools, sessionID)
+	}
+	p.lastActive = time.Now()
+	p.mu.Unlock()
+	if err != nil {
 		p.log.Warn("closing an abandoned session failed", "session", sessionID, "err", err)
 	}
 }
@@ -488,8 +547,7 @@ func sessionParams(sessionID string, spec SessionSpec) map[string]any {
 		params["sessionId"] = sessionID
 	}
 	antigravity := map[string]any{
-		"eagerMcpServers":    []string{BridgeServer},
-		"forceAllToolsEager": true,
+		"eagerMcpServers": []string{BridgeServer},
 	}
 	if spec.SystemAppend != "" {
 		antigravity["systemPrompt"] = map[string]string{"append": spec.SystemAppend}
@@ -577,6 +635,10 @@ func (p *Proc) markLive(sessionID string, allowedTools []string) {
 		}
 	}
 	p.mu.Lock()
+	if p.sessionGen == nil {
+		p.sessionGen = map[string]uint64{}
+	}
+	p.sessionGen[sessionID]++
 	p.live[sessionID] = true
 	if len(allowed) > 0 {
 		p.allowedTools[sessionID] = allowed

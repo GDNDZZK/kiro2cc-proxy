@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -145,6 +146,7 @@ func TestMatchCheckpointOverride(t *testing.T) {
 			"48 8b 44 24 50 "+ // 0x17: mov rax, [rsp+0x50]
 			"c9 c3", // 0x1c: leave; ret
 	)
+	orig := slices.Clone(body)
 	hits := matchCheckpointOverride(body, []int{0x00}, []int{0x12})
 	if len(hits) != 1 {
 		t.Fatalf("got %d matches, want 1", len(hits))
@@ -156,8 +158,9 @@ func TestMatchCheckpointOverride(t *testing.T) {
 		t.Fatalf("rewritten branch = %x %x, want eb 07", body[0x0e], body[0x0f])
 	}
 
-	// Reject when MergeConfigsDedup is outside the skipped fallthrough range.
-	if bad := matchCheckpointOverride(body, []int{0x00}, []int{0x17}); len(bad) != 0 {
+	// Reject when MergeConfigsDedup is outside the skipped fallthrough range
+	// (tested against the unmodified fixture so the JE is still present).
+	if bad := matchCheckpointOverride(orig, []int{0x00}, []int{0x17}); len(bad) != 0 {
 		t.Fatalf("got %d matches with merge outside fallthrough, want 0", len(bad))
 	}
 

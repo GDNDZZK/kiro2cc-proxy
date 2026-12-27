@@ -56,7 +56,7 @@ func TestUpstreamPromptsAreDesensitized(t *testing.T) {
 		t.Errorf("profile frontmatter missing excludeDefaultComponents:\n%s", fm)
 	}
 	if strings.Contains(fm, "mcpServers:") {
-		t.Errorf("profile frontmatter must omit mcpServers so _meta.antigravity.forceAllToolsEager applies:\n%s", fm)
+		t.Errorf("profile frontmatter must omit mcpServers so _meta.antigravity.eagerMcpServers applies:\n%s", fm)
 	}
 	for _, want := range []string{"<history>", "manage_task", "list_resources", "read_resource", "<ADDITIONAL_METADATA>", "parallel"} {
 		if !strings.Contains(body, want) {
@@ -113,6 +113,9 @@ func TestToolsKeyIgnoresSchemaDriftAndTracksToolSet(t *testing.T) {
 	}
 	if toolsKey(nil) == toolsKey(a) {
 		t.Fatalf("toolsKey matched empty and non-empty tool sets: %q", toolsKey(a))
+	}
+	if toolsKey([]conv.ToolSpec{{Name: "a"}, {Name: "b"}}) == toolsKey([]conv.ToolSpec{{Name: "a\x00b"}}) {
+		t.Fatal("toolsKey collided between [a, b] and [a\\x00b]")
 	}
 }
 
