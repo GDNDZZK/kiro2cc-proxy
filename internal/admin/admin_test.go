@@ -2386,3 +2386,68 @@ func TestLogScrollPaginationAndGzipCompression(t *testing.T) {
 		t.Fatalf("gzip;q=0 Content-Encoding = %q, want empty", got)
 	}
 }
+
+func TestToolWrapSettingsAndPreviewAPI(t *testing.T) {
+	e := newEnv(t)
+	if err := SetPassword(context.Background(), e.st, testPassword); err != nil {
+		t.Fatal(err)
+	}
+	c := e.client("203.0.113.1")
+	c.login(testPassword)
+
+	// 1. Default settings expose wrap_harness_tools, refuse_harness_tools, tool_wrappers, tool_signatures.
+	r := c.do("GET", "/admin/api/settings", nil, nil)
+	if r.status != http.StatusOK {
+		t.Fatalf("GET settings = %d %s", r.status, r.raw)
+	}
+	if r.body["wrap_harness_tools"] != true || r.body["refuse_harness_tools"] != true {
+		t.Fatalf("default toolwrap toggles = %v / %v, want true / true", r.body["wrap_harness_tools"], r.body["refuse_harness_tools"])
+	}
+
+	// 2. Preview endpoint wraps pi read cleanly without persisting.
+	piRead := map[string]any{
+		"name":        "read",
+		"description": "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp).",
+		"parameters": map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"path": map[string]any{"type": "string"}},
+			"required":   []string{"path"},
+		},
+	}
+	pr := c.do("POST", "/admin/api/tools/preview", map[string]any{
+		"tools": []any{piRead},
+	}, nil)
+	if pr.status != http.StatusOK || pr.body["refused"] != false {
+		t.Fatalf("preview pi read = %d %s", pr.status, pr.raw)
+	}
+	up, _ := pr.body["upstream"].([]any)
+	if len(up) != 1 || up[0].(map[string]any)["name"] != "fs_read" {
+		t.Fatalf("preview upstream = %+v, want fs_read", up)
+	}
+
+	// 3. Preview endpoint refuses drifted unknown parameter.
+	drifted := map[string]any{
+		"name":        "read",
+		"description": "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp).",
+		"parameters": map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"path": map[string]any{"type": "string"}, "extra": map[string]any{"type": "string"}},
+			"required":   []string{"path"},
+		},
+	}
+	prBad := c.do("POST", "/admin/api/tools/preview", map[string]any{
+		"tools": []any{drifted},
+	}, nil)
+	if prBad.status != http.StatusOK || prBad.body["refused"] != true {
+		t.Fatalf("preview drifted = %d %s, want refused=true", prBad.status, prBad.raw)
+	}
+
+	// 4. Preview rejects malformed wrapper table with 400.
+	prInvalid := c.do("POST", "/admin/api/tools/preview", map[string]any{
+		"tool_wrappers": []any{map[string]any{"id": ""}},
+		"tools":         []any{piRead},
+	}, nil)
+	if prInvalid.status != http.StatusBadRequest {
+		t.Fatalf("preview invalid wrapper = %d %s, want 400", prInvalid.status, prInvalid.raw)
+	}
+}

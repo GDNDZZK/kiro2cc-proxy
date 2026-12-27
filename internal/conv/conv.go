@@ -51,10 +51,10 @@ type Message struct {
 
 // ToolSpec is a client tool offered to the model.
 type ToolSpec struct {
-	Name        string
-	Description string
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
 	// Parameters is a JSON Schema object.
-	Parameters json.RawMessage
+	Parameters json.RawMessage `json:"parameters,omitempty"`
 }
 
 // Request is one completion request.

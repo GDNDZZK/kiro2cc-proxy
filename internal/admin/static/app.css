@@ -184,3 +184,14 @@ svg.reset-chart .curve-peak { fill: var(--accent); }
 svg.reset-chart .hover-line { stroke: var(--muted); stroke-dasharray: 2 2; opacity: .7; pointer-events: none; }
 svg.reset-chart .hover-dot { fill: var(--accent); stroke: var(--card); stroke-width: 2; pointer-events: none; }
 .reset-caption { margin: 4px 0 10px; font-size: 12px; }
+
+.diff-split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; align-items: stretch; }
+@media (max-width: 960px) { .diff-split { grid-template-columns: minmax(0, 1fr); } }
+.diff-pane { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.diff-pane textarea { width: 100%; flex: 1; min-height: 280px; resize: vertical; }
+.diff-box { font-family: var(--mono); font-size: 12px; line-height: 1.45; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 0; max-height: 360px; overflow: auto; white-space: pre; flex: 1; }
+.diff-line { display: block; padding: 0 8px; min-height: 1.45em; }
+.diff-add { background: rgba(21, 128, 61, .16); color: var(--ok); }
+.diff-del { background: rgba(185, 28, 28, .16); color: var(--bad); }
+.diff-hunk { color: var(--accent); background: rgba(37, 99, 235, .08); padding: 2px 8px; }
+.diff-empty { color: var(--muted); padding: 12px; white-space: normal; }

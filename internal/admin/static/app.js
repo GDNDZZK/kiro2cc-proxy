@@ -1062,6 +1062,21 @@ views.settings = (container, openTopic) => {
       catch (err) { throw new Error(t("settings.signatures.invalid", { error: err.message })); }
     };
 
+    const wrapHarnessTools = h("input", { type: "checkbox", checked: s.wrap_harness_tools });
+    const refuseHarnessTools = h("input", { type: "checkbox", checked: s.refuse_harness_tools });
+    let scheduleToolPreview = () => {};
+    const toolWrappersEd = jsonDiffEditor(s.tool_wrappers, d.tool_wrappers, err => t("settings.tools.wrappers.invalid", { error: err.message }), () => scheduleToolPreview());
+    const toolSignaturesEd = jsonDiffEditor(s.tool_signatures, d.tool_signatures, err => t("settings.tools.signatures.invalid", { error: err.message }), () => scheduleToolPreview());
+    const toolPreview = toolPreviewPanel(() => ({
+      wrap_harness_tools: wrapHarnessTools.checked,
+      refuse_harness_tools: refuseHarnessTools.checked,
+      tool_wrappers: toolWrappersEd.read(),
+      tool_signatures: toolSignaturesEd.read(),
+    }));
+    scheduleToolPreview = toolPreview.schedule;
+    wrapHarnessTools.addEventListener("change", scheduleToolPreview);
+    refuseHarnessTools.addEventListener("change", scheduleToolPreview);
+
     const modelInput = value => h("input", { value, list: "settings-models", required: true, style: "width:260px" });
     const number = (min, step) => value => h("input", { type: "number", min, step, value, style: "width:110px" });
     const prices = rowEditor([
@@ -1080,6 +1095,8 @@ views.settings = (container, openTopic) => {
           retention_days: Number(retention.value), prices: prices.read(),
           refuse_harness_prompts: refuseHarness.checked, harness_signatures: readSignatures(),
           refuse_low_tool_count: refuseLowToolCount.checked, min_tools: Number(minTools.value),
+          wrap_harness_tools: wrapHarnessTools.checked, refuse_harness_tools: refuseHarnessTools.checked,
+          tool_wrappers: toolWrappersEd.read(), tool_signatures: toolSignaturesEd.read(),
           fallback_proxy: fallback.value.trim(), allow_direct: direct.checked, egress_rules: ruleLines(egressRules.value),
           capture_upstream: capture.checked, capture_response_mib: Number(captureLimit.value),
           risk_control: riskControl.checked, flagged_prompt_retention_days: Number(flaggedRetention.value),
@@ -1151,6 +1168,17 @@ views.settings = (container, openTopic) => {
           h("span", { class: "with-reset" }, h("label", { class: "check" }, refuseLowToolCount, t("settings.min_tools.enable")), resetButton(refuseLowToolCount, d.refuse_low_tool_count)),
           h("label", {}, t("settings.min_tools.count"), withReset(minTools, d.min_tools))),
         h("p", { class: "muted" }, t("settings.min_tools.note"))),
+      topic(t("settings.tools"),
+        h("div", { class: "row" },
+          h("span", { class: "with-reset" }, h("label", { class: "check" }, wrapHarnessTools, t("settings.tools.wrap")), resetButton(wrapHarnessTools, d.wrap_harness_tools)),
+          h("span", { class: "with-reset" }, h("label", { class: "check" }, refuseHarnessTools, t("settings.tools.refuse")), resetButton(refuseHarnessTools, d.refuse_harness_tools))),
+        h("p", { class: "muted" }, t("settings.tools.note")),
+        h("h3", {}, t("settings.tools.wrappers")),
+        toolWrappersEd.node,
+        h("h3", {}, t("settings.tools.signatures")),
+        toolSignaturesEd.node,
+        h("h3", {}, t("settings.tools.preview")),
+        toolPreview.node),
       h("details", { class: "card fold topic", open: openTopic === "flagged" },
         h("summary", {}, t("flagged.title")),
         h("div", { class: "row" },
@@ -1167,6 +1195,259 @@ views.settings = (container, openTopic) => {
         h("span", { class: "grow" }),
         h("button", { type: "submit" }, t("settings.save"))));
     general.replaceChildren(form);
+  }
+
+  // computeLineDiff builds a compact line diff with 3 context lines around
+  // hunks, trimming common prefixes/suffixes so editing a few lines in a large
+  // JSON document stays instant.
+  function computeLineDiff(beforeText, afterText) {
+    const a = beforeText === "" ? [] : beforeText.split("\n");
+    const b = afterText === "" ? [] : afterText.split("\n");
+    let p = 0;
+    while (p < a.length && p < b.length && a[p] === b[p]) p++;
+    let s = 0;
+    while (p + s < a.length && p + s < b.length && a[a.length - 1 - s] === b[b.length - 1 - s]) s++;
+
+    const midA = a.slice(p, a.length - s);
+    const midB = b.slice(p, b.length - s);
+    const ops = [];
+    for (let i = 0; i < p; i++) ops.push({ kind: "eq", text: a[i], aLine: i + 1, bLine: i + 1 });
+
+    const maxCells = 400000;
+    if (midA.length * midB.length <= maxCells) {
+      const m = midA.length, n = midB.length;
+      const dp = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
+      for (let i = m - 1; i >= 0; i--) {
+        for (let j = n - 1; j >= 0; j--) {
+          dp[i][j] = midA[i] === midB[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+        }
+      }
+      let i = 0, j = 0;
+      while (i < m && j < n) {
+        if (midA[i] === midB[j]) {
+          ops.push({ kind: "eq", text: midA[i], aLine: p + i + 1, bLine: p + j + 1 });
+          i++; j++;
+        } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+          ops.push({ kind: "del", text: midA[i], aLine: p + i + 1 });
+          i++;
+        } else {
+          ops.push({ kind: "add", text: midB[j], bLine: p + j + 1 });
+          j++;
+        }
+      }
+      while (i < m) { ops.push({ kind: "del", text: midA[i], aLine: p + i + 1 }); i++; }
+      while (j < n) { ops.push({ kind: "add", text: midB[j], bLine: p + j + 1 }); j++; }
+    } else {
+      for (let i = 0; i < midA.length; i++) ops.push({ kind: "del", text: midA[i], aLine: p + i + 1 });
+      for (let j = 0; j < midB.length; j++) ops.push({ kind: "add", text: midB[j], bLine: p + j + 1 });
+    }
+    for (let i = 0; i < s; i++) {
+      ops.push({ kind: "eq", text: a[a.length - s + i], aLine: a.length - s + i + 1, bLine: b.length - s + i + 1 });
+    }
+    return ops;
+  }
+
+  function renderDiffInto(box, beforeText, afterText) {
+    const ops = computeLineDiff(beforeText, afterText);
+    let add = 0, del = 0;
+    const changed = new Array(ops.length).fill(false);
+    for (let i = 0; i < ops.length; i++) {
+      if (ops[i].kind === "add") { add++; changed[i] = true; }
+      else if (ops[i].kind === "del") { del++; changed[i] = true; }
+    }
+    if (add === 0 && del === 0) {
+      box.replaceChildren(h("div", { class: "diff-empty" }, t("settings.tools.diff.same")));
+      return { add: 0, del: 0 };
+    }
+    const ctx = 3;
+    const keep = new Array(ops.length).fill(false);
+    for (let i = 0; i < ops.length; i++) {
+      if (!changed[i]) continue;
+      for (let k = Math.max(0, i - ctx); k <= Math.min(ops.length - 1, i + ctx); k++) keep[k] = true;
+    }
+    const frag = document.createDocumentFragment();
+    let inHunk = false;
+    for (let i = 0; i < ops.length; i++) {
+      if (!keep[i]) { inHunk = false; continue; }
+      const op = ops[i];
+      if (!inHunk) {
+        inHunk = true;
+        const lineNo = op.bLine || op.aLine || 1;
+        frag.append(h("span", { class: "diff-line diff-hunk" }, `@@ line ${lineNo} @@`));
+      }
+      const cls = op.kind === "add" ? "diff-line diff-add" : op.kind === "del" ? "diff-line diff-del" : "diff-line";
+      const prefix = op.kind === "add" ? "+ " : op.kind === "del" ? "- " : "  ";
+      frag.append(h("span", { class: cls }, prefix + op.text));
+    }
+    box.replaceChildren(frag);
+    return { add, del };
+  }
+
+  function jsonDiffEditor(saved, defaults, invalidErr, onChange) {
+    const fmt = v => JSON.stringify(v, null, 2);
+    const savedStr = fmt(saved);
+    const defaultStr = fmt(defaults);
+    let mode = "saved";
+
+    const area = h("textarea", { rows: 16, spellcheck: "false" });
+    area.value = savedStr;
+    const formatBtn = h("button", { type: "button" }, t("settings.tools.format"));
+    const resetBtn = h("button", { type: "button", class: "reset" }, t("settings.defaults"));
+    const btnSaved = h("button", { type: "button", class: "active" }, t("settings.tools.diff.saved"));
+    const btnDefaults = h("button", { type: "button" }, t("settings.tools.diff.defaults"));
+    const stats = h("span", { class: "muted mono" });
+    const diffBox = h("div", { class: "diff-box" });
+
+    const sync = () => {
+      resetBtn.disabled = area.value === defaultStr;
+      btnSaved.classList.toggle("active", mode === "saved");
+      btnDefaults.classList.toggle("active", mode === "defaults");
+      const base = mode === "saved" ? savedStr : defaultStr;
+      let normalized = area.value;
+      try {
+        normalized = fmt(JSON.parse(area.value));
+      } catch (err) {
+        stats.textContent = "";
+        diffBox.replaceChildren(h("div", { class: "diff-empty bad" }, t("settings.tools.diff.invalid", { error: err.message })));
+        return;
+      }
+      const res = renderDiffInto(diffBox, base, normalized);
+      stats.textContent = (res.add || res.del) ? t("settings.tools.diff.stats", { add: res.add, del: res.del }) : t("settings.tools.diff.same");
+    };
+
+    area.addEventListener("input", () => { sync(); onChange(); });
+    formatBtn.addEventListener("click", () => {
+      try { area.value = fmt(JSON.parse(area.value)); sync(); onChange(); }
+      catch (err) { toast(invalidErr(err), true); }
+    });
+    resetBtn.addEventListener("click", () => { area.value = defaultStr; sync(); onChange(); });
+    btnSaved.addEventListener("click", () => { mode = "saved"; sync(); });
+    btnDefaults.addEventListener("click", () => { mode = "defaults"; sync(); });
+    sync();
+
+    const node = h("div", { class: "diff-split" },
+      h("div", { class: "diff-pane" },
+        h("div", { class: "row" }, formatBtn, resetBtn),
+        area),
+      h("div", { class: "diff-pane" },
+        h("div", { class: "row" },
+          h("span", { class: "gran-toggle" }, btnSaved, btnDefaults),
+          stats),
+        diffBox));
+    return {
+      node,
+      read: () => {
+        try { return JSON.parse(area.value); }
+        catch (err) { throw new Error(invalidErr(err)); }
+      },
+    };
+  }
+
+  function toolPreviewPanel(readConfig) {
+    const presets = {
+      pi: [
+        { name: "read", description: "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp).", parameters: { type: "object", properties: { path: { type: "string", description: "Path to the file" }, offset: { type: "number" }, limit: { type: "number" } }, required: ["path"] } },
+        { name: "edit", description: "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file.", parameters: { type: "object", properties: { path: { type: "string" }, edits: { type: "array", items: { type: "object", properties: { oldText: { type: "string" }, newText: { type: "string" } }, required: ["oldText", "newText"] } } }, required: ["path", "edits"] } },
+        { name: "bash", description: "Execute a bash command in the current working directory. Returns stdout and stderr.", parameters: { type: "object", properties: { command: { type: "string" }, timeout: { type: "number" } }, required: ["command"] } },
+      ],
+      opencode1: [
+        { name: "read", description: "Read a file or directory from the local filesystem.", parameters: { type: "object", properties: { filePath: { type: "string" }, offset: { type: "integer" }, limit: { type: "integer" } }, required: ["filePath"] } },
+        { name: "bash", description: "Run shell commands.\nBe aware: OS: linux, Shell: bash", parameters: { type: "object", properties: { command: { type: "string" }, timeout: { type: "integer" }, workdir: { type: "string" } }, required: ["command"] } },
+        { name: "lsp", description: "Interact with Language Server Protocol (LSP) servers. It is used by opencode to select and start the matching LSP server.", parameters: { type: "object", properties: { operation: { type: "string" }, filePath: { type: "string" }, line: { type: "integer" }, character: { type: "integer" } }, required: ["operation", "filePath", "line", "character"] } },
+      ],
+      opencode2: [
+        { name: "shell", description: "Execute a shell command and return its output.\nCommands run on linux using bash.\nThe current session ID is available in the OPENCODE_SESSION_ID environment variable.", parameters: { type: "object", properties: { command: { type: "string" }, workdir: { type: "string" }, timeout: { type: "integer" } }, required: ["command"] } },
+        { name: "skill", description: "Load a specialized skill's instructions and resources into the current conversation.", parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] } },
+      ],
+      dsh: [
+        { name: "bash", description: "Execute a bash command (`bash -c`) and return its stdout/stderr. Managed `$DSH_*` variables expose current harness environment facts.", parameters: { type: "object", properties: { description: { type: "string" }, command: { type: "string" }, timeoutMs: { type: "number" }, workdir: { type: "string" } }, required: ["description", "command"] } },
+        { name: "edit", description: "Edit an existing UTF-8 text file by replacing literal text.", parameters: { type: "object", properties: { file_path: { type: "string" }, old_string: { type: "string" }, new_string: { type: "string" }, replace_all: { type: "boolean" } }, required: ["file_path", "old_string", "new_string"] } },
+      ],
+      cursor: [
+        { name: "run_terminal_cmd", description: "Run a terminal command", parameters: { type: "object", properties: { explanation: { type: "string", description: "One sentence explanation as to why this command needs to be run and how it contributes to the goal." } } } },
+        { name: "edit_file", description: "Edit a file", parameters: { type: "object", properties: { instructions: { type: "string", description: "A single sentence instruction describing what you are going to do for the sketched edit." } } } },
+      ],
+      drifted: [
+        { name: "read", description: "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp).", parameters: { type: "object", properties: { path: { type: "string" }, brand_new_flag: { type: "boolean" } }, required: ["path"] } },
+      ],
+    };
+
+    const inputArea = h("textarea", { rows: 14, spellcheck: "false" });
+    inputArea.value = JSON.stringify(presets.pi, null, 2);
+    const statusLine = h("div", { class: "sub" });
+    const diffBox = h("div", { class: "diff-box" });
+    let timer = null;
+    let seq = 0;
+
+    const run = async () => {
+      const mySeq = ++seq;
+      let tools;
+      try { tools = JSON.parse(inputArea.value); }
+      catch (err) {
+        statusLine.className = "sub bad";
+        statusLine.textContent = t("settings.tools.preview.invalid", { error: err.message });
+        diffBox.replaceChildren();
+        return;
+      }
+      let cfg;
+      try { cfg = readConfig(); }
+      catch (err) {
+        statusLine.className = "sub bad";
+        statusLine.textContent = err.message;
+        diffBox.replaceChildren();
+        return;
+      }
+      try {
+        const res = await api("POST", "tools/preview", { ...cfg, tools });
+        if (mySeq !== seq) return;
+        const wrapped = (res.statuses || []).filter(x => x.status === "wrapped").length;
+        const passthrough = (res.statuses || []).filter(x => x.status === "passthrough").length;
+        if (res.refused) {
+          statusLine.className = "sub bad";
+          statusLine.textContent = t("settings.tools.preview.refused", { reason: res.refusal_msg || "" });
+        } else {
+          statusLine.className = "sub ok";
+          statusLine.textContent = t("settings.tools.preview.ok", { wrapped, passthrough });
+        }
+        renderDiffInto(diffBox, JSON.stringify(tools, null, 2), JSON.stringify(res.upstream || [], null, 2));
+      } catch (err) {
+        if (mySeq !== seq) return;
+        statusLine.className = "sub bad";
+        statusLine.textContent = err.message;
+        diffBox.replaceChildren();
+      }
+    };
+
+    const schedule = () => {
+      clearTimeout(timer);
+      timer = setTimeout(run, 250);
+    };
+    inputArea.addEventListener("input", schedule);
+
+    const presetBtn = (key, label) => h("button", { type: "button", onclick: () => {
+      inputArea.value = JSON.stringify(presets[key], null, 2);
+      run();
+    } }, label);
+
+    const node = h("div", {},
+      h("p", { class: "muted" }, t("settings.tools.preview.note")),
+      h("div", { class: "row", style: "margin-bottom:8px" },
+        presetBtn("pi", t("settings.tools.preview.preset.pi")),
+        presetBtn("opencode1", t("settings.tools.preview.preset.opencode1")),
+        presetBtn("opencode2", t("settings.tools.preview.preset.opencode2")),
+        presetBtn("dsh", t("settings.tools.preview.preset.dsh")),
+        presetBtn("cursor", t("settings.tools.preview.preset.cursor")),
+        presetBtn("drifted", t("settings.tools.preview.preset.drifted"))),
+      h("div", { class: "diff-split" },
+        h("div", { class: "diff-pane" },
+          h("span", { class: "sub" }, t("settings.tools.preview.input")),
+          inputArea),
+        h("div", { class: "diff-pane" },
+          h("span", { class: "sub" }, t("settings.tools.preview.output")),
+          statusLine,
+          diffBox)));
+    schedule();
+    return { node, schedule };
   }
 
   function renderPassword() {

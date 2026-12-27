@@ -9,7 +9,9 @@ import (
 	"time"
 
 	"agyrelay/internal/control"
+	"agyrelay/internal/conv"
 	"agyrelay/internal/store"
+	"agyrelay/internal/toolwrap"
 	"agyrelay/internal/usage"
 )
 
@@ -26,6 +28,10 @@ func (h *Handler) getSettings(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) putSettings(w http.ResponseWriter, r *http.Request) {
 	cur := h.control.Settings()
 	s := control.Settings{
+		WrapHarnessTools:        cur.WrapHarnessTools,
+		RefuseHarnessTools:      cur.RefuseHarnessTools,
+		ToolWrappers:            cur.ToolWrappers,
+		ToolSignatures:          cur.ToolSignatures,
 		ResetRouting:            cur.ResetRouting,
 		ResetRoutingStartHours:  cur.ResetRoutingStartHours,
 		ResetRoutingMaxWeight:   cur.ResetRoutingMaxWeight,
@@ -40,6 +46,33 @@ func (h *Handler) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	h.audit(r, "settings_changed", "")
 	h.getSettings(w, r)
+}
+
+type toolPreviewRequest struct {
+	WrapHarnessTools   bool                 `json:"wrap_harness_tools"`
+	RefuseHarnessTools bool                 `json:"refuse_harness_tools"`
+	ToolWrappers       []toolwrap.Wrapper   `json:"tool_wrappers"`
+	ToolSignatures     []toolwrap.Signature `json:"tool_signatures"`
+	Tools              []conv.ToolSpec      `json:"tools"`
+}
+
+func (h *Handler) previewTools(w http.ResponseWriter, r *http.Request) {
+	cur := h.control.Settings()
+	req := toolPreviewRequest{
+		WrapHarnessTools:   cur.WrapHarnessTools,
+		RefuseHarnessTools: cur.RefuseHarnessTools,
+		ToolWrappers:       cur.ToolWrappers,
+		ToolSignatures:     cur.ToolSignatures,
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	res, err := h.control.PreviewTools(req.ToolWrappers, req.WrapHarnessTools, req.ToolSignatures, req.RefuseHarnessTools, req.Tools)
+	if err != nil {
+		h.fail(w, "preview tools", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 type modelView struct {
