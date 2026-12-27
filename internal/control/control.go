@@ -426,12 +426,13 @@ type Control struct {
 	cfg Config
 	log *slog.Logger
 
-	mu       sync.Mutex
-	settings Settings
-	keys     map[string]conv.Caller // active keys, by key hash
-	allKeys  map[string]store.Key   // active + revoked keys, by key hash
-	logins   map[string]*pendingLogin
-	warmup   *warmupTracker
+	mu         sync.Mutex
+	settingsMu sync.Mutex
+	settings   Settings
+	keys       map[string]conv.Caller // active keys, by key hash
+	allKeys    map[string]store.Key   // active + revoked keys, by key hash
+	logins     map[string]*pendingLogin
+	warmup     *warmupTracker
 }
 
 // New registers the stored accounts with the pool and loads the API keys.
@@ -552,6 +553,9 @@ func (c *Control) Settings() Settings {
 
 // UpdateSettings validates, stores, and applies s.
 func (c *Control) UpdateSettings(ctx context.Context, s Settings) error {
+	c.settingsMu.Lock()
+	defer c.settingsMu.Unlock()
+
 	clean, err := cleanProxy(s.FallbackProxy)
 	if err != nil {
 		return err
@@ -607,6 +611,44 @@ func (c *Control) UpdateSettings(ctx context.Context, s Settings) error {
 	}
 	c.wakeWarmup()
 	return nil
+}
+
+// UpdateToolWrappers atomically replaces only ToolWrappers in settings.
+// When expected is non-nil, it must match the currently stored wrappers or the
+// update fails with ConflictError so concurrent edits are never silently lost.
+func (c *Control) UpdateToolWrappers(ctx context.Context, expected, next []toolwrap.Wrapper) error {
+	c.settingsMu.Lock()
+	defer c.settingsMu.Unlock()
+
+	cloned := toolwrap.CloneWrappers(next)
+	if cloned == nil {
+		cloned = []toolwrap.Wrapper{}
+	}
+	if err := toolwrap.ValidateWrappers(cloned); err != nil {
+		return &InputError{err.Error()}
+	}
+	s := c.Settings()
+	if expected != nil && !wrappersEqual(s.ToolWrappers, expected) {
+		return &ConflictError{"tool wrappers changed elsewhere; reload before saving"}
+	}
+	s.ToolWrappers = cloned
+	if err := c.cfg.Store.SetSetting(ctx, settingsKey, s); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.settings = s
+	c.mu.Unlock()
+	c.cfg.Gateway.SetToolWrap(s.ToolWrappers, s.WrapHarnessTools, s.ToolSignatures, s.RefuseHarnessTools)
+	return nil
+}
+
+func wrappersEqual(a, b []toolwrap.Wrapper) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	ab, errA := json.Marshal(a)
+	bb, errB := json.Marshal(b)
+	return errA == nil && errB == nil && bytes.Equal(ab, bb)
 }
 
 // PreviewTools validates candidate wrapper/signature tables and evaluates them
@@ -752,6 +794,11 @@ func (c *Control) RunRetention(ctx context.Context) {
 type InputError struct{ Message string }
 
 func (e *InputError) Error() string { return e.Message }
+
+// ConflictError indicates a concurrent update conflict; the caller should reload.
+type ConflictError struct{ Message string }
+
+func (e *ConflictError) Error() string { return e.Message }
 
 func validateAccountName(name string) error {
 	if name == "" || len(name) > 64 {

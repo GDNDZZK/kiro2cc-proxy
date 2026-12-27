@@ -120,6 +120,8 @@ function table(columns, rows, rowClass, afterRow) {
 
 const views = {};
 let cleanup = null;
+let beforeLeave = null;
+let activeHash = "";
 
 function showLogin() {
   stopView();
@@ -130,17 +132,24 @@ function showLogin() {
 }
 
 function stopView() {
+  beforeLeave = null;
   if (cleanup) cleanup();
   cleanup = null;
 }
 
 function route() {
   if (isUserPage) return;
+  const nextHash = location.hash || "#accounts";
+  if (beforeLeave && nextHash !== activeHash && !beforeLeave()) {
+    history.replaceState(null, "", activeHash);
+    return;
+  }
   stopView();
+  activeHash = nextHash;
   // "#upstream/12" opens the view "upstream" with the argument "12".
-  const [name, ...args] = (location.hash || "#accounts").slice(1).split("/");
+  const [name, ...args] = nextHash.slice(1).split("/");
   const view = views[name] ? name : "accounts";
-  const tab = view === "upstream" ? "calls" : view === "flagged" ? "settings" : view;
+  const tab = view === "upstream" ? "calls" : (view === "flagged" || view === "tools") ? "settings" : view;
   for (const a of document.querySelectorAll("#tabs a")) a.classList.toggle("active", a.getAttribute("href") === "#" + tab);
   const container = document.getElementById("view");
   container.replaceChildren();
@@ -1064,18 +1073,24 @@ views.settings = (container, openTopic) => {
 
     const wrapHarnessTools = h("input", { type: "checkbox", checked: s.wrap_harness_tools });
     const refuseHarnessTools = h("input", { type: "checkbox", checked: s.refuse_harness_tools });
-    let scheduleToolPreview = () => {};
-    const toolWrappersEd = jsonDiffEditor(s.tool_wrappers, d.tool_wrappers, err => t("settings.tools.wrappers.invalid", { error: err.message }), () => scheduleToolPreview());
-    const toolSignaturesEd = jsonDiffEditor(s.tool_signatures, d.tool_signatures, err => t("settings.tools.signatures.invalid", { error: err.message }), () => scheduleToolPreview());
-    const toolPreview = toolPreviewPanel(() => ({
-      wrap_harness_tools: wrapHarnessTools.checked,
-      refuse_harness_tools: refuseHarnessTools.checked,
-      tool_wrappers: toolWrappersEd.read(),
-      tool_signatures: toolSignaturesEd.read(),
-    }));
-    scheduleToolPreview = toolPreview.schedule;
-    wrapHarnessTools.addEventListener("change", scheduleToolPreview);
-    refuseHarnessTools.addEventListener("change", scheduleToolPreview);
+    const jsonSettingArea = (saved, defaults, invalidErr, rows = 14) => {
+      const area = h("textarea", { rows, spellcheck: "false", class: "tools-full-area" });
+      const savedStr = signaturesJSON(saved);
+      const defaultStr = signaturesJSON(defaults);
+      area.value = savedStr;
+      const reset = h("button", { type: "button", class: "reset" }, t("settings.defaults"));
+      const sync = () => { reset.disabled = area.value === defaultStr; };
+      reset.addEventListener("click", () => { area.value = defaultStr; sync(); });
+      area.addEventListener("input", sync);
+      sync();
+      const read = () => {
+        try { return JSON.parse(area.value); }
+        catch (err) { throw new Error(invalidErr(err)); }
+      };
+      return { area, reset, read, dirty: () => area.value !== savedStr };
+    };
+    const toolWrappersEd = jsonSettingArea(s.tool_wrappers, d.tool_wrappers, err => t("settings.tools.wrappers.invalid", { error: err.message }), 16);
+    const toolSignaturesEd = jsonSettingArea(s.tool_signatures, d.tool_signatures, err => t("settings.tools.signatures.invalid", { error: err.message }), 14);
 
     const modelInput = value => h("input", { value, list: "settings-models", required: true, style: "width:260px" });
     const number = (min, step) => value => h("input", { type: "number", min, step, value, style: "width:110px" });
@@ -1096,7 +1111,8 @@ views.settings = (container, openTopic) => {
           refuse_harness_prompts: refuseHarness.checked, harness_signatures: readSignatures(),
           refuse_low_tool_count: refuseLowToolCount.checked, min_tools: Number(minTools.value),
           wrap_harness_tools: wrapHarnessTools.checked, refuse_harness_tools: refuseHarnessTools.checked,
-          tool_wrappers: toolWrappersEd.read(), tool_signatures: toolSignaturesEd.read(),
+          ...(toolWrappersEd.dirty() ? { tool_wrappers: toolWrappersEd.read() } : {}),
+          ...(toolSignaturesEd.dirty() ? { tool_signatures: toolSignaturesEd.read() } : {}),
           fallback_proxy: fallback.value.trim(), allow_direct: direct.checked, egress_rules: ruleLines(egressRules.value),
           capture_upstream: capture.checked, capture_response_mib: Number(captureLimit.value),
           risk_control: riskControl.checked, flagged_prompt_retention_days: Number(flaggedRetention.value),
@@ -1168,17 +1184,20 @@ views.settings = (container, openTopic) => {
           h("span", { class: "with-reset" }, h("label", { class: "check" }, refuseLowToolCount, t("settings.min_tools.enable")), resetButton(refuseLowToolCount, d.refuse_low_tool_count)),
           h("label", {}, t("settings.min_tools.count"), withReset(minTools, d.min_tools))),
         h("p", { class: "muted" }, t("settings.min_tools.note"))),
-      topic(t("settings.tools"),
+      h("details", { class: "card fold topic", open: openTopic === "tools" },
+        h("summary", {}, t("settings.tools")),
         h("div", { class: "row" },
           h("span", { class: "with-reset" }, h("label", { class: "check" }, wrapHarnessTools, t("settings.tools.wrap")), resetButton(wrapHarnessTools, d.wrap_harness_tools)),
           h("span", { class: "with-reset" }, h("label", { class: "check" }, refuseHarnessTools, t("settings.tools.refuse")), resetButton(refuseHarnessTools, d.refuse_harness_tools))),
         h("p", { class: "muted" }, t("settings.tools.note")),
+        h("div", { class: "row tools-launch-row" },
+          h("a", { class: "button-link", href: "#tools" }, t("settings.tools.open_editor"))),
         h("h3", {}, t("settings.tools.wrappers")),
-        toolWrappersEd.node,
+        toolWrappersEd.area,
+        h("div", { class: "row tools-reset-row" }, toolWrappersEd.reset),
         h("h3", {}, t("settings.tools.signatures")),
-        toolSignaturesEd.node,
-        h("h3", {}, t("settings.tools.preview")),
-        toolPreview.node),
+        toolSignaturesEd.area,
+        h("div", { class: "row tools-reset-row" }, toolSignaturesEd.reset)),
       h("details", { class: "card fold topic", open: openTopic === "flagged" },
         h("summary", {}, t("flagged.title")),
         h("div", { class: "row" },
@@ -1195,318 +1214,6 @@ views.settings = (container, openTopic) => {
         h("span", { class: "grow" }),
         h("button", { type: "submit" }, t("settings.save"))));
     general.replaceChildren(form);
-  }
-
-  // computeLineDiff uses Myers O((N+M)*D) diff after trimming common prefix
-  // and suffix lines, keeping sparse edits in multi-thousand-line JSON tables
-  // minimal and instantaneous.
-  function computeLineDiff(beforeText, afterText) {
-    const a = beforeText === "" ? [] : beforeText.split("\n");
-    const b = afterText === "" ? [] : afterText.split("\n");
-    let p = 0;
-    while (p < a.length && p < b.length && a[p] === b[p]) p++;
-    let s = 0;
-    while (p + s < a.length && p + s < b.length && a[a.length - 1 - s] === b[b.length - 1 - s]) s++;
-
-    const midA = a.slice(p, a.length - s);
-    const midB = b.slice(p, b.length - s);
-    const ops = [];
-    for (let i = 0; i < p; i++) ops.push({ kind: "eq", text: a[i], aLine: i + 1, bLine: i + 1 });
-
-    const m = midA.length, n = midB.length;
-    if (m === 0) {
-      for (let j = 0; j < n; j++) ops.push({ kind: "add", text: midB[j], bLine: p + j + 1 });
-    } else if (n === 0) {
-      for (let i = 0; i < m; i++) ops.push({ kind: "del", text: midA[i], aLine: p + i + 1 });
-    } else {
-      const maxD = Math.min(m + n, 500);
-      const offset = maxD;
-      let v = new Int32Array(2 * maxD + 1);
-      const trace = [];
-      let foundD = -1;
-      for (let d = 0; d <= maxD; d++) {
-        trace.push(v.slice());
-        for (let k = -d; k <= d; k += 2) {
-          let x;
-          if (k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1])) {
-            x = v[offset + k + 1];
-          } else {
-            x = v[offset + k - 1] + 1;
-          }
-          let y = x - k;
-          while (x < m && y < n && midA[x] === midB[y]) { x++; y++; }
-          v[offset + k] = x;
-          if (x >= m && y >= n) { foundD = d; break; }
-        }
-        if (foundD >= 0) break;
-      }
-      if (foundD >= 0) {
-        const rev = [];
-        let x = m, y = n;
-        for (let d = foundD; d > 0; d--) {
-          const prevV = trace[d];
-          const k = x - y;
-          let prevK;
-          if (k === -d || (k !== d && prevV[offset + k - 1] < prevV[offset + k + 1])) {
-            prevK = k + 1;
-          } else {
-            prevK = k - 1;
-          }
-          const prevX = prevV[offset + prevK];
-          const prevY = prevX - prevK;
-          while (x > prevX && y > prevY) {
-            rev.push({ kind: "eq", text: midA[x - 1], aLine: p + x, bLine: p + y });
-            x--; y--;
-          }
-          if (x === prevX) {
-            rev.push({ kind: "add", text: midB[y - 1], bLine: p + y });
-            y--;
-          } else {
-            rev.push({ kind: "del", text: midA[x - 1], aLine: p + x });
-            x--;
-          }
-        }
-        while (x > 0 && y > 0) {
-          rev.push({ kind: "eq", text: midA[x - 1], aLine: p + x, bLine: p + y });
-          x--; y--;
-        }
-        for (let i = rev.length - 1; i >= 0; i--) ops.push(rev[i]);
-      } else {
-        for (let i = 0; i < m; i++) ops.push({ kind: "del", text: midA[i], aLine: p + i + 1 });
-        for (let j = 0; j < n; j++) ops.push({ kind: "add", text: midB[j], bLine: p + j + 1 });
-      }
-    }
-    for (let i = 0; i < s; i++) {
-      ops.push({ kind: "eq", text: a[a.length - s + i], aLine: a.length - s + i + 1, bLine: b.length - s + i + 1 });
-    }
-    return ops;
-  }
-
-  function renderDiffInto(box, beforeText, afterText) {
-    const ops = computeLineDiff(beforeText, afterText);
-    let add = 0, del = 0;
-    const changed = new Array(ops.length).fill(false);
-    for (let i = 0; i < ops.length; i++) {
-      if (ops[i].kind === "add") { add++; changed[i] = true; }
-      else if (ops[i].kind === "del") { del++; changed[i] = true; }
-    }
-    if (add === 0 && del === 0) {
-      box.replaceChildren(h("div", { class: "diff-empty" }, t("settings.tools.diff.same")));
-      return { add: 0, del: 0 };
-    }
-    const ctx = 3;
-    const keep = new Array(ops.length).fill(false);
-    for (let i = 0; i < ops.length; i++) {
-      if (!changed[i]) continue;
-      for (let k = Math.max(0, i - ctx); k <= Math.min(ops.length - 1, i + ctx); k++) keep[k] = true;
-    }
-    const frag = document.createDocumentFragment();
-    let inHunk = false;
-    for (let i = 0; i < ops.length; i++) {
-      if (!keep[i]) { inHunk = false; continue; }
-      const op = ops[i];
-      if (!inHunk) {
-        inHunk = true;
-        const lineNo = op.bLine || op.aLine || 1;
-        frag.append(h("span", { class: "diff-line diff-hunk" }, `@@ line ${lineNo} @@`));
-      }
-      const cls = op.kind === "add" ? "diff-line diff-add" : op.kind === "del" ? "diff-line diff-del" : "diff-line";
-      const prefix = op.kind === "add" ? "+ " : op.kind === "del" ? "- " : "  ";
-      frag.append(h("span", { class: cls }, prefix + op.text));
-    }
-    box.replaceChildren(frag);
-    return { add, del };
-  }
-
-  function jsonDiffEditor(saved, defaults, invalidErr, onChange) {
-    const fmt = v => JSON.stringify(v, null, 2);
-    const savedStr = fmt(saved);
-    const defaultStr = fmt(defaults);
-    let mode = "saved";
-
-    const area = h("textarea", { rows: 16, spellcheck: "false" });
-    area.value = savedStr;
-    const formatBtn = h("button", { type: "button" }, t("settings.tools.format"));
-    const resetBtn = h("button", { type: "button", class: "reset" }, t("settings.defaults"));
-    const btnSaved = h("button", { type: "button", class: "active" }, t("settings.tools.diff.saved"));
-    const btnDefaults = h("button", { type: "button" }, t("settings.tools.diff.defaults"));
-    const stats = h("span", { class: "muted mono" });
-    const diffBox = h("div", { class: "diff-box" });
-
-    const sync = () => {
-      resetBtn.disabled = area.value === defaultStr;
-      btnSaved.classList.toggle("active", mode === "saved");
-      btnDefaults.classList.toggle("active", mode === "defaults");
-      const base = mode === "saved" ? savedStr : defaultStr;
-      let normalized = area.value;
-      try {
-        normalized = fmt(JSON.parse(area.value));
-      } catch (err) {
-        stats.textContent = "";
-        diffBox.replaceChildren(h("div", { class: "diff-empty bad" }, t("settings.tools.diff.invalid", { error: err.message })));
-        return;
-      }
-      const res = renderDiffInto(diffBox, base, normalized);
-      stats.textContent = (res.add || res.del) ? t("settings.tools.diff.stats", { add: res.add, del: res.del }) : t("settings.tools.diff.same");
-    };
-
-    area.addEventListener("input", () => { sync(); onChange(); });
-    formatBtn.addEventListener("click", () => {
-      try { area.value = fmt(JSON.parse(area.value)); sync(); onChange(); }
-      catch (err) { toast(invalidErr(err), true); }
-    });
-    resetBtn.addEventListener("click", () => { area.value = defaultStr; sync(); onChange(); });
-    btnSaved.addEventListener("click", () => { mode = "saved"; sync(); });
-    btnDefaults.addEventListener("click", () => { mode = "defaults"; sync(); });
-    sync();
-
-    const node = h("div", { class: "diff-split" },
-      h("div", { class: "diff-pane" },
-        h("div", { class: "row" }, formatBtn, resetBtn),
-        area),
-      h("div", { class: "diff-pane" },
-        h("div", { class: "row" },
-          h("span", { class: "gran-toggle" }, btnSaved, btnDefaults),
-          stats),
-        diffBox));
-    return {
-      node,
-      read: () => {
-        try { return JSON.parse(area.value); }
-        catch (err) { throw new Error(invalidErr(err)); }
-      },
-    };
-  }
-
-  function toolPreviewPanel(readConfig) {
-    const presets = {
-      pi: [
-        { name: "read", description: "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp).", parameters: { type: "object", properties: { path: { type: "string", description: "Path to the file" }, offset: { type: "number" }, limit: { type: "number" } }, required: ["path"] } },
-        { name: "edit", description: "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file.", parameters: { type: "object", properties: { path: { type: "string" }, edits: { type: "array", items: { type: "object", properties: { oldText: { type: "string" }, newText: { type: "string" } }, required: ["oldText", "newText"] } } }, required: ["path", "edits"] } },
-        { name: "bash", description: "Execute a bash command in the current working directory. Returns stdout and stderr.", parameters: { type: "object", properties: { command: { type: "string" }, timeout: { type: "number" } }, required: ["command"] } },
-      ],
-      opencode1: [
-        { name: "read", description: "Read a file or directory from the local filesystem.", parameters: { type: "object", properties: { filePath: { type: "string" }, offset: { type: "integer" }, limit: { type: "integer" } }, required: ["filePath"] } },
-        { name: "bash", description: "Run shell commands.\nBe aware: OS: linux, Shell: bash", parameters: { type: "object", properties: { command: { type: "string" }, timeout: { type: "integer" }, workdir: { type: "string" } }, required: ["command"] } },
-        { name: "lsp", description: "Interact with Language Server Protocol (LSP) servers. It is used by opencode to select and start the matching LSP server.", parameters: { type: "object", properties: { operation: { type: "string" }, filePath: { type: "string" }, line: { type: "integer" }, character: { type: "integer" } }, required: ["operation", "filePath", "line", "character"] } },
-      ],
-      opencode2: [
-        { name: "shell", description: "Execute a shell command and return its output.\nCommands run on linux using bash.\nThe current session ID is available in the OPENCODE_SESSION_ID environment variable.", parameters: { type: "object", properties: { command: { type: "string" }, workdir: { type: "string" }, timeout: { type: "integer" } }, required: ["command"] } },
-        { name: "skill", description: "Load a specialized skill's instructions and resources into the current conversation.", parameters: { type: "object", properties: { id: { type: "string" } }, required: ["id"] } },
-      ],
-      dsh: [
-        { name: "bash", description: "Execute a bash command (`bash -c`) and return its stdout/stderr. Managed `$DSH_*` variables expose current harness environment facts.", parameters: { type: "object", properties: { description: { type: "string" }, command: { type: "string" }, timeoutMs: { type: "number" }, workdir: { type: "string" } }, required: ["description", "command"] } },
-        { name: "edit", description: "Edit an existing UTF-8 text file by replacing literal text.", parameters: { type: "object", properties: { file_path: { type: "string" }, old_string: { type: "string" }, new_string: { type: "string" }, replace_all: { type: "boolean" } }, required: ["file_path", "old_string", "new_string"] } },
-      ],
-      cursor: [
-        { name: "run_terminal_cmd", description: "Run a terminal command", parameters: { type: "object", properties: { explanation: { type: "string", description: "One sentence explanation as to why this command needs to be run and how it contributes to the goal." } } } },
-        { name: "edit_file", description: "Edit a file", parameters: { type: "object", properties: { instructions: { type: "string", description: "A single sentence instruction describing what you are going to do for the sketched edit." } } } },
-      ],
-      drifted: [
-        { name: "read", description: "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp).", parameters: { type: "object", properties: { path: { type: "string" }, brand_new_flag: { type: "boolean" } }, required: ["path"] } },
-      ],
-    };
-
-    const inputArea = h("textarea", { rows: 14, spellcheck: "false" });
-    inputArea.value = JSON.stringify(presets.pi, null, 2);
-    const statusLine = h("div", { class: "sub" });
-    const diffBox = h("div", { class: "diff-box" });
-    let timer = null;
-    let seq = 0;
-    let controller = null;
-
-    const cancelPending = () => {
-      seq++;
-      clearTimeout(timer);
-      timer = null;
-      if (controller) {
-        controller.abort();
-        controller = null;
-      }
-    };
-
-    const run = async () => {
-      cancelPending();
-      if (!node.isConnected) return;
-      const mySeq = seq;
-      let tools;
-      try { tools = JSON.parse(inputArea.value); }
-      catch (err) {
-        statusLine.className = "sub bad";
-        statusLine.textContent = t("settings.tools.preview.invalid", { error: err.message });
-        diffBox.replaceChildren();
-        return;
-      }
-      let cfg;
-      try { cfg = readConfig(); }
-      catch (err) {
-        statusLine.className = "sub bad";
-        statusLine.textContent = err.message;
-        diffBox.replaceChildren();
-        return;
-      }
-      controller = new AbortController();
-      const myController = controller;
-      try {
-        const res = await api("POST", "tools/preview", { ...cfg, tools }, { signal: myController.signal });
-        if (mySeq !== seq || !node.isConnected) return;
-        const wrapped = (res.statuses || []).filter(x => x.status === "wrapped").length;
-        const incomplete = (res.statuses || []).filter(x => x.status === "incomplete").length;
-        const passthrough = (res.statuses || []).filter(x => x.status === "passthrough").length;
-        if (res.refused) {
-          statusLine.className = "sub bad";
-          statusLine.textContent = t("settings.tools.preview.refused", { reason: res.refusal_msg || "" });
-        } else if (incomplete > 0) {
-          statusLine.className = "sub warn";
-          statusLine.textContent = t("settings.tools.preview.ok_incomplete", { wrapped, incomplete, passthrough });
-        } else {
-          statusLine.className = "sub ok";
-          statusLine.textContent = t("settings.tools.preview.ok", { wrapped, passthrough });
-        }
-        const baseTools = res.input || tools;
-        renderDiffInto(diffBox, JSON.stringify(baseTools, null, 2), JSON.stringify(res.upstream || [], null, 2));
-      } catch (err) {
-        if (err && err.name === "AbortError") return;
-        if (mySeq !== seq || !node.isConnected) return;
-        statusLine.className = "sub bad";
-        statusLine.textContent = err.message;
-        diffBox.replaceChildren();
-      } finally {
-        if (controller === myController) controller = null;
-      }
-    };
-
-    const schedule = () => {
-      cancelPending();
-      timer = setTimeout(run, 250);
-    };
-    inputArea.addEventListener("input", schedule);
-
-    const presetBtn = (key, label) => h("button", { type: "button", onclick: () => {
-      cancelPending();
-      inputArea.value = JSON.stringify(presets[key], null, 2);
-      run();
-    } }, label);
-
-    const node = h("div", {},
-      h("p", { class: "muted" }, t("settings.tools.preview.note")),
-      h("div", { class: "row", style: "margin-bottom:8px" },
-        presetBtn("pi", t("settings.tools.preview.preset.pi")),
-        presetBtn("opencode1", t("settings.tools.preview.preset.opencode1")),
-        presetBtn("opencode2", t("settings.tools.preview.preset.opencode2")),
-        presetBtn("dsh", t("settings.tools.preview.preset.dsh")),
-        presetBtn("cursor", t("settings.tools.preview.preset.cursor")),
-        presetBtn("drifted", t("settings.tools.preview.preset.drifted"))),
-      h("div", { class: "diff-split" },
-        h("div", { class: "diff-pane" },
-          h("span", { class: "sub" }, t("settings.tools.preview.input")),
-          inputArea),
-        h("div", { class: "diff-pane" },
-          h("span", { class: "sub" }, t("settings.tools.preview.output")),
-          statusLine,
-          diffBox)));
-    schedule();
-    return { node, schedule };
   }
 
   function renderPassword() {
@@ -3696,6 +3403,1021 @@ views.flagged = (container, rawFingerprint) => {
   });
 
   return () => ctl.abort();
+};
+
+// ---- tool wrappers editor --------------------------------------------
+
+const RESERVED_TOOL_NAMES = new Set([
+  "parallel", "read_file", "run_command", "write_file", "edit_file",
+  "send_message", "schedule", "search_web", "ask_question",
+  "generate_image", "update_steps", "run_workflow",
+]);
+
+function cloneParamEntries(entries) {
+  return entries.map(e => ({
+    clientKey: e.clientKey,
+    name: e.name,
+    description: e.description,
+    props: cloneParamEntries(e.props),
+  }));
+}
+
+function parseParamEntries(paramsObj) {
+  if (!paramsObj || typeof paramsObj !== "object") return [];
+  return Object.keys(paramsObj).sort().map(key => {
+    const spec = paramsObj[key] || {};
+    return {
+      clientKey: key,
+      name: spec.name || "",
+      description: spec.description || "",
+      props: parseParamEntries(spec.props),
+    };
+  });
+}
+
+function serializeParamEntries(entries, ruleLabel, strict) {
+  const out = Object.create(null);
+  const seen = new Set();
+  for (const e of entries) {
+    const key = e.clientKey;
+    if (!key.trim()) {
+      if (strict) throw new Error(t("tools.params.empty_key", { rule: ruleLabel }));
+      continue;
+    }
+    if (seen.has(key)) {
+      if (strict) throw new Error(t("tools.params.dup_key", { rule: ruleLabel, key }));
+      continue;
+    }
+    seen.add(key);
+    const spec = { name: e.name, description: e.description };
+    const nested = serializeParamEntries(e.props, ruleLabel, strict);
+    if (Object.keys(nested).length > 0) spec.props = nested;
+    out[key] = spec;
+  }
+  return out;
+}
+
+function countParamEntries(entries) {
+  let n = 0;
+  for (const e of entries) n += 1 + countParamEntries(e.props);
+  return n;
+}
+
+function fromDraftWrapper(d, strict) {
+  const ruleLabel = d.id.trim() || d.client_name.trim() || "?";
+  const out = {
+    id: d.id,
+    harness: d.harness,
+    client_name: d.client_name,
+    name: d.name,
+    description: d.description,
+  };
+  if (d.match_descriptions.length) out.match_descriptions = [...d.match_descriptions];
+  if (d.required_props.length) out.required_props = [...d.required_props];
+  if (d.disallowed_props.length) out.disallowed_props = [...d.disallowed_props];
+  const extracts = d.extracts
+    .filter(ex => ex.placeholder || ex.pattern || ex.prefix || ex.join || ex.default || ex.multi)
+    .map(ex => {
+      const item = { placeholder: ex.placeholder, pattern: ex.pattern };
+      if (ex.multi) item.multi = true;
+      if (ex.prefix) item.prefix = ex.prefix;
+      if (ex.join) item.join = ex.join;
+      if (ex.default) item.default = ex.default;
+      return item;
+    });
+  if (extracts.length) out.extracts = extracts;
+  const params = serializeParamEntries(d.params, ruleLabel, strict);
+  if (Object.keys(params).length) out.params = params;
+  return out;
+}
+
+const cmpCodeUnit = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+function canonParamEntries(entries) {
+  return entries.map(e => ({
+    k: e.clientKey,
+    n: e.name,
+    d: e.description,
+    p: canonParamEntries(e.props),
+  })).sort((a, b) => cmpCodeUnit(a.k, b.k));
+}
+
+function canonDraftWrapper(d) {
+  return JSON.stringify({
+    id: d.id,
+    harness: d.harness,
+    client_name: d.client_name,
+    match_descriptions: d.match_descriptions,
+    required_props: d.required_props,
+    disallowed_props: d.disallowed_props,
+    name: d.name,
+    description: d.description,
+    extracts: d.extracts
+      .filter(ex => ex.placeholder || ex.pattern || ex.prefix || ex.join || ex.default || ex.multi)
+      .map(ex => ({
+        placeholder: ex.placeholder,
+        pattern: ex.pattern,
+        multi: Boolean(ex.multi),
+        prefix: ex.prefix || "",
+        join: ex.join || "",
+        default: ex.default || "",
+      })),
+    params: canonParamEntries(d.params),
+  });
+}
+
+function samplePropsFromEntries(entries, extraRequired) {
+  const properties = Object.create(null);
+  for (const e of entries) {
+    const key = e.clientKey;
+    if (!key.trim()) continue;
+    if (e.props.length > 0) {
+      properties[key] = {
+        type: "array",
+        items: { type: "object", properties: samplePropsFromEntries(e.props) },
+      };
+    } else {
+      properties[key] = { type: "string", description: `Original ${key}` };
+    }
+  }
+  for (const req of extraRequired || []) {
+    if (req.trim() && !Object.hasOwn(properties, req)) properties[req] = { type: "string" };
+  }
+  return properties;
+}
+
+function sampleExtractLines(extracts) {
+  const lines = [];
+  const add = line => { if (line && !lines.includes(line)) lines.push(line); };
+  for (const ex of extracts || []) {
+    const pat = ex.pattern || "";
+    if (/OS:/i.test(pat)) add("Be aware: OS: linux, Shell: bash");
+    else if (/Shell:/i.test(pat)) add("Shell: bash");
+    else if (pat.includes("Commands run on ")) add("Commands run on linux using bash.");
+    else if (pat.includes("using ")) add("Commands run on linux using bash.");
+    else if (pat.includes("The current year is ")) add("The current year is 2026");
+    else if (ex.placeholder === "agents" || pat.includes("^-\\s+")) add("- explore: Search the codebase");
+  }
+  return lines;
+}
+
+function sampleToolForDraft(d) {
+  const extractLines = sampleExtractLines(d.extracts);
+  const extractJoined = extractLines.join("\n").toLowerCase();
+  const lines = d.match_descriptions.filter(s => s.trim() && !extractJoined.includes(s.toLowerCase()));
+  lines.push(...extractLines);
+  const desc = lines.length ? lines.join("\n") : `Sample description for ${d.client_name || "tool"}.`;
+  const reqProps = d.required_props.filter(s => s.trim());
+  const properties = samplePropsFromEntries(d.params, reqProps);
+  const parameters = { type: "object", properties };
+  if (reqProps.length) parameters.required = reqProps;
+  return [{ name: d.client_name || "tool", description: desc, parameters }];
+}
+
+function extractPlaceholders(text) {
+  const found = [];
+  const seen = new Set();
+  for (const m of (text || "").matchAll(/\{\{([^}]+)\}\}/g)) {
+    const name = m[1].trim();
+    if (name && !seen.has(name)) {
+      seen.add(name);
+      found.push(name);
+    }
+  }
+  return found;
+}
+
+const parseCSVList = text => text.split(",").map(s => s.trim()).filter(Boolean);
+const parseLineList = text => text.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+
+views.tools = (container, ...rawArgs) => {
+  let initialID = "";
+  try { initialID = decodeURIComponent(rawArgs.join("/")); }
+  catch { initialID = rawArgs.join("/"); }
+
+  let nextUID = 1;
+  let loaded = false;
+  let saving = false;
+  let disposed = false;
+  let hasConflict = false;
+  let currentSettings = null;
+  let savedWrappers = [];
+  let defaultByID = new Map();
+  let drafts = [];
+  let selectedUID = null;
+  let filterText = "";
+  let filterHarness = "";
+  let sidebarRefs = new Map();
+  let previewOpen = false;
+  let previewCtl = null;
+  let previewTimer = null;
+  let previewSeq = 0;
+  let resetRuleBtn = null;
+  let triggerPreview = () => {};
+  const loadCtl = new AbortController();
+
+  const toDraft = (w, savedCanon, origId = null) => ({
+    _uid: nextUID++,
+    _savedCanon: savedCanon,
+    _origId: origId,
+    id: w.id || "",
+    harness: w.harness || "",
+    client_name: w.client_name || "",
+    match_descriptions: [...(w.match_descriptions || [])],
+    required_props: [...(w.required_props || [])],
+    disallowed_props: [...(w.disallowed_props || [])],
+    name: w.name || "",
+    description: w.description || "",
+    extracts: (w.extracts || []).map(ex => ({
+      placeholder: ex.placeholder || "",
+      pattern: ex.pattern || "",
+      multi: Boolean(ex.multi),
+      prefix: ex.prefix || "",
+      join: ex.join || "",
+      default: ex.default || "",
+    })),
+    params: parseParamEntries(w.params),
+  });
+
+  const savedDraftCanon = w => canonDraftWrapper(toDraft(w, null));
+
+  const statusText = h("span", { class: "sub" }, t("tools.loading"));
+  const discardBtn = h("button", { type: "button", disabled: true }, t("tools.discard"));
+  const saveBtn = h("button", { type: "button", class: "primary", disabled: true }, t("common.save"));
+  const topBar = h("div", { class: "tools-bar" },
+    h("h1", {}, t("tools.title")),
+    h("a", { href: "#settings/tools" }, t("tools.back")),
+    h("span", { class: "grow" }),
+    statusText, discardBtn, saveBtn);
+
+  const searchInput = h("input", { type: "search", placeholder: t("tools.search"), disabled: true });
+  const harnessSelect = h("select", { disabled: true });
+  const addBtn = h("button", { type: "button", disabled: true }, t("tools.add"));
+  const listBox = h("div", { class: "tools-list" });
+  const sidebar = h("aside", { class: "card tools-sidebar" },
+    h("div", { class: "tools-sidebar-controls" }, searchInput, harnessSelect, addBtn),
+    listBox);
+  const mainPane = h("section", { class: "tools-main" },
+    h("div", { class: "card" }, h("p", { class: "muted tools-empty-msg" }, t("tools.loading"))));
+  const harnessDatalist = h("datalist", { id: "tools-harnesses" });
+  const workspace = h("fieldset", { class: "tools-fieldset", disabled: true },
+    h("div", { class: "tools-layout" }, sidebar, mainPane));
+
+  container.append(topBar, harnessDatalist, workspace);
+
+  const selectedDraft = () => drafts.find(d => d._uid === selectedUID) || null;
+
+  function draftChangeKind(d) {
+    if (d._savedCanon === null) return "added";
+    return canonDraftWrapper(d) !== d._savedCanon ? "modified" : "";
+  }
+
+  function countUnsavedChanges() {
+    let changes = 0;
+    let keptSaved = 0;
+    for (const d of drafts) {
+      if (d._savedCanon === null) { changes++; continue; }
+      keptSaved++;
+      if (canonDraftWrapper(d) !== d._savedCanon) changes++;
+    }
+    const deleted = Math.max(0, savedWrappers.length - keptSaved);
+    return changes + deleted;
+  }
+
+  function syncToolbar() {
+    const busy = !loaded || saving;
+    workspace.disabled = busy;
+    searchInput.disabled = busy;
+    harnessSelect.disabled = busy;
+    addBtn.disabled = busy;
+    const dirty = loaded ? countUnsavedChanges() : 0;
+    discardBtn.disabled = busy || dirty === 0;
+    saveBtn.disabled = busy || dirty === 0;
+    if (!loaded) {
+      statusText.className = "sub";
+      statusText.textContent = t("tools.loading");
+    } else if (dirty === 0) {
+      statusText.className = "sub";
+      statusText.textContent = t("tools.saved_state");
+    } else {
+      statusText.className = "sub warn";
+      statusText.textContent = t("tools.unsaved", { count: dirty });
+    }
+    const cur = selectedDraft();
+    if (resetRuleBtn && cur) {
+      const def = defaultByID.get(cur.id);
+      resetRuleBtn.disabled = busy || !def || canonDraftWrapper(cur) === savedDraftCanon(def);
+    }
+  }
+
+  function syncHarnessOptions() {
+    const names = [...new Set(drafts.map(d => d.harness.trim()).filter(Boolean))].sort();
+    const prev = filterHarness;
+    harnessSelect.replaceChildren(
+      h("option", { value: "" }, t("tools.all_harnesses")),
+      ...names.map(name => h("option", { value: name, selected: name === prev }, name)));
+    if (prev && !names.includes(prev)) {
+      filterHarness = "";
+      harnessSelect.value = "";
+    }
+    harnessDatalist.replaceChildren(...names.map(name => h("option", { value: name })));
+  }
+
+  function syncSidebarItem(d) {
+    const ref = sidebarRefs.get(d._uid);
+    if (!ref) return;
+    ref.clientSpan.textContent = d.client_name.trim() || "?";
+    ref.upSpan.textContent = d.name.trim() || "?";
+    ref.idSpan.textContent = d.id.trim() || "—";
+    const kind = draftChangeKind(d);
+    ref.dot.hidden = !kind;
+    ref.dot.className = kind === "added" ? "tools-dot added" : "tools-dot";
+  }
+
+  function updateHash(d) {
+    const target = d && d.id.trim() ? "#tools/" + encodeURIComponent(d.id) : "#tools";
+    activeHash = target;
+    if (location.hash !== target) history.replaceState(null, "", target);
+  }
+
+  function renderSidebar() {
+    sidebarRefs = new Map();
+    const q = filterText.trim().toLowerCase();
+    const filtered = drafts.filter(d => {
+      if (filterHarness && d.harness.trim() !== filterHarness) return false;
+      if (!q) return true;
+      return d.id.toLowerCase().includes(q)
+        || d.client_name.toLowerCase().includes(q)
+        || d.name.toLowerCase().includes(q)
+        || d.harness.toLowerCase().includes(q);
+    });
+    if (!filtered.length) {
+      listBox.replaceChildren(h("p", { class: "muted tools-list-msg" },
+        drafts.length ? t("tools.no_match") : t("tools.empty")));
+      return;
+    }
+    const groups = new Map();
+    for (const d of filtered) {
+      const g = d.harness.trim() || t("tools.unnamed_harness");
+      if (!groups.has(g)) groups.set(g, []);
+      groups.get(g).push(d);
+    }
+    const frag = document.createDocumentFragment();
+    for (const [group, items] of groups.entries()) {
+      frag.append(h("div", { class: "tools-group-title" },
+        h("span", {}, group),
+        h("span", {}, String(items.length))));
+      for (const d of items) {
+        const clientSpan = h("span", { class: "mono tools-item-name" });
+        const upSpan = h("span", { class: "mono tools-item-upstream" });
+        const dot = h("span", { class: "tools-dot", hidden: true });
+        const idSpan = h("span", { class: "mono tools-item-id" });
+        const btn = h("button", {
+          type: "button",
+          class: d._uid === selectedUID ? "tools-item active" : "tools-item",
+          onclick: () => selectDraft(d._uid),
+        },
+          h("div", { class: "tools-item-top" },
+            clientSpan,
+            h("span", { class: "tools-item-arrow" }, "→"),
+            upSpan,
+            dot),
+          idSpan);
+        sidebarRefs.set(d._uid, { btn, clientSpan, upSpan, idSpan, dot });
+        syncSidebarItem(d);
+        frag.append(btn);
+      }
+    }
+    listBox.replaceChildren(frag);
+  }
+
+  function selectDraft(uid) {
+    selectedUID = uid;
+    for (const [id, ref] of sidebarRefs.entries()) {
+      ref.btn.classList.toggle("active", id === selectedUID);
+    }
+    const cur = selectedDraft();
+    updateHash(cur);
+    renderMain();
+    syncToolbar();
+  }
+
+  function cancelPreview() {
+    previewSeq++;
+    clearTimeout(previewTimer);
+    previewTimer = null;
+    if (previewCtl) {
+      previewCtl.abort();
+      previewCtl = null;
+    }
+  }
+
+  function renderMain() {
+    cancelPreview();
+    triggerPreview = () => {};
+    resetRuleBtn = null;
+    const d = selectedDraft();
+    if (!d) {
+      mainPane.replaceChildren(h("div", { class: "card" }, h("p", { class: "muted tools-empty-msg" }, t("tools.empty"))));
+      return;
+    }
+
+    let syncPreviewSample = () => {};
+    const onRuleEdited = () => {
+      if (filterText.trim() || filterHarness) renderSidebar();
+      else syncSidebarItem(d);
+      syncToolbar();
+      syncPreviewSample();
+      if (previewOpen) triggerPreview();
+    };
+
+    // ---- Rule identity & actions card ----
+    const idInput = h("input", { class: "mono", value: d.id, placeholder: "harness/tool" });
+    idInput.addEventListener("input", () => {
+      d.id = idInput.value;
+      updateHash(d);
+      onRuleEdited();
+    });
+    const harnessInput = h("input", { value: d.harness, list: "tools-harnesses", placeholder: "pi" });
+    harnessInput.addEventListener("input", () => {
+      d.harness = harnessInput.value;
+      syncHarnessOptions();
+      renderSidebar();
+      syncToolbar();
+      if (previewOpen) triggerPreview();
+    });
+
+    resetRuleBtn = h("button", {
+      type: "button",
+      class: "reset",
+      onclick: () => {
+        const def = defaultByID.get(d.id);
+        if (!def) return;
+        const fresh = toDraft(def, d._savedCanon, d._origId);
+        fresh._uid = d._uid;
+        const idx = drafts.findIndex(x => x._uid === d._uid);
+        drafts[idx] = fresh;
+        syncHarnessOptions();
+        renderSidebar();
+        renderMain();
+        syncToolbar();
+      },
+    }, t("tools.reset_rule"));
+
+    const dupBtn = h("button", {
+      type: "button",
+      onclick: () => {
+        const clone = {
+          _uid: nextUID++,
+          _savedCanon: null,
+          _origId: null,
+          id: d.id,
+          harness: d.harness,
+          client_name: d.client_name,
+          match_descriptions: [...d.match_descriptions],
+          required_props: [...d.required_props],
+          disallowed_props: [...d.disallowed_props],
+          name: d.name,
+          description: d.description,
+          extracts: d.extracts.map(ex => ({ ...ex })),
+          params: cloneParamEntries(d.params),
+        };
+        let candidate = (d.id.trim() || "custom/tool") + "-copy";
+        const used = new Set(drafts.map(x => x.id.trim()));
+        let n = 2;
+        while (used.has(candidate)) candidate = `${d.id.trim() || "custom/tool"}-copy-${n++}`;
+        clone.id = candidate;
+        const idx = drafts.findIndex(x => x._uid === d._uid);
+        drafts.splice(idx + 1, 0, clone);
+        selectedUID = clone._uid;
+        syncHarnessOptions();
+        renderSidebar();
+        updateHash(clone);
+        renderMain();
+        syncToolbar();
+      },
+    }, t("tools.duplicate"));
+
+    const delBtn = h("button", {
+      type: "button",
+      class: "danger",
+      onclick: () => {
+        const idx = drafts.findIndex(x => x._uid === d._uid);
+        drafts.splice(idx, 1);
+        const next = drafts[idx] || drafts[idx - 1] || null;
+        selectedUID = next ? next._uid : null;
+        syncHarnessOptions();
+        renderSidebar();
+        updateHash(next);
+        renderMain();
+        syncToolbar();
+      },
+    }, t("common.remove"));
+
+    const metaCard = h("div", { class: "card" },
+      h("div", { class: "row" },
+        h("label", { class: "grow" }, t("tools.id"), idInput),
+        h("label", { class: "grow" }, t("tools.harness"), harnessInput),
+        h("div", { class: "row tools-meta-actions" }, resetRuleBtn, dupBtn, delBtn)));
+
+    // ---- Side-by-side comparison & editor card ----
+    const clientNameInput = h("input", { class: "mono", value: d.client_name });
+    const upstreamNameInput = h("input", { class: "mono", value: d.name });
+    const nameBadge = h("span", { class: "badge" });
+
+    const syncNameBadge = () => {
+      const c = d.client_name.trim();
+      const u = d.name.trim();
+      if (RESERVED_TOOL_NAMES.has(u)) {
+        nameBadge.className = "badge bad";
+        nameBadge.textContent = t("tools.name.reserved");
+      } else if (c && u && c === u) {
+        nameBadge.className = "badge muted";
+        nameBadge.textContent = t("tools.name.unchanged");
+      } else {
+        nameBadge.className = "badge ok";
+        nameBadge.textContent = t("tools.name.renamed");
+      }
+    };
+    clientNameInput.addEventListener("input", () => {
+      d.client_name = clientNameInput.value;
+      syncNameBadge();
+      onRuleEdited();
+    });
+    upstreamNameInput.addEventListener("input", () => {
+      d.name = upstreamNameInput.value;
+      syncNameBadge();
+      onRuleEdited();
+    });
+    syncNameBadge();
+
+    const matchDescsArea = h("textarea", { rows: 3, spellcheck: "false" });
+    matchDescsArea.value = d.match_descriptions.join("\n");
+    matchDescsArea.addEventListener("input", () => {
+      d.match_descriptions = parseLineList(matchDescsArea.value);
+      onRuleEdited();
+    });
+
+    const reqPropsInput = h("input", { class: "mono", value: d.required_props.join(", ") });
+    reqPropsInput.addEventListener("input", () => {
+      d.required_props = parseCSVList(reqPropsInput.value);
+      onRuleEdited();
+    });
+
+    const disPropsInput = h("input", { class: "mono", value: d.disallowed_props.join(", ") });
+    disPropsInput.addEventListener("input", () => {
+      d.disallowed_props = parseCSVList(disPropsInput.value);
+      onRuleEdited();
+    });
+
+    const upstreamDescArea = h("textarea", { rows: 9, spellcheck: "false" });
+    upstreamDescArea.value = d.description;
+    const placeholderBar = h("div", { class: "tools-placeholders" });
+
+    const syncPlaceholders = () => {
+      const used = extractPlaceholders(d.description);
+      const defined = new Set(d.extracts.map(ex => ex.placeholder.trim()).filter(Boolean));
+      const usedSet = new Set(used);
+      const pills = [];
+      for (const name of used) {
+        const ok = defined.has(name);
+        pills.push(h("span", { class: ok ? "badge ok mono" : "badge bad mono" },
+          ok ? t("tools.placeholder.defined", { token: `{{${name}}}` }) : t("tools.placeholder.missing", { token: `{{${name}}}` })));
+      }
+      for (const name of defined) {
+        if (!usedSet.has(name)) {
+          pills.push(h("span", { class: "badge warn mono" },
+            t("tools.placeholder.unused", { token: `{{${name}}}` })));
+        }
+      }
+      placeholderBar.replaceChildren(...pills);
+    };
+
+    upstreamDescArea.addEventListener("input", () => {
+      d.description = upstreamDescArea.value;
+      syncPlaceholders();
+      onRuleEdited();
+    });
+
+    // Extracts editor (inside Client pane)
+    const extractsSummary = h("summary");
+    const extractsList = h("div");
+    const extractsDetails = h("details", { class: "tools-extracts", open: d.extracts.length > 0 },
+      extractsSummary, extractsList);
+
+    const renderExtracts = () => {
+      extractsSummary.textContent = t("tools.extracts", { count: d.extracts.length });
+      const cards = d.extracts.map((ex, idx) => {
+        const ph = h("input", { class: "mono", value: ex.placeholder, placeholder: "os" });
+        const pat = h("textarea", { class: "mono", rows: 2, spellcheck: "false", placeholder: "(?i)OS:\\s*([^\\n]+)" });
+        pat.value = ex.pattern;
+        const def = h("textarea", { class: "mono", rows: 2, spellcheck: "false" });
+        def.value = ex.default;
+        const pre = h("textarea", { class: "mono", rows: 2, spellcheck: "false" });
+        pre.value = ex.prefix;
+        const join = h("textarea", { class: "mono", rows: 2, spellcheck: "false" });
+        join.value = ex.join;
+        const multi = h("input", { type: "checkbox", checked: ex.multi });
+        ph.addEventListener("input", () => { ex.placeholder = ph.value; syncPlaceholders(); onRuleEdited(); });
+        pat.addEventListener("input", () => { ex.pattern = pat.value; onRuleEdited(); });
+        def.addEventListener("input", () => { ex.default = def.value; onRuleEdited(); });
+        pre.addEventListener("input", () => { ex.prefix = pre.value; onRuleEdited(); });
+        join.addEventListener("input", () => { ex.join = join.value; onRuleEdited(); });
+        multi.addEventListener("change", () => { ex.multi = multi.checked; onRuleEdited(); });
+        return h("div", { class: "tools-extract-card" },
+          h("div", { class: "tools-two-col" },
+            h("label", {}, t("tools.extracts.placeholder"), ph),
+            h("label", {}, t("tools.extracts.default"), def)),
+          h("label", {}, t("tools.extracts.pattern"), pat),
+          h("div", { class: "tools-two-col" },
+            h("label", {}, t("tools.extracts.prefix"), pre),
+            h("label", {}, t("tools.extracts.join"), join)),
+          h("div", { class: "row" },
+            h("label", { class: "check tools-check" }, multi, t("tools.extracts.multi")),
+            h("span", { class: "grow" }),
+            h("button", {
+              type: "button",
+              class: "danger",
+              onclick: () => {
+                d.extracts.splice(idx, 1);
+                renderExtracts();
+                syncPlaceholders();
+                onRuleEdited();
+              },
+            }, t("common.remove"))));
+      });
+      const addExBtn = h("button", {
+        type: "button",
+        onclick: () => {
+          d.extracts.push({ placeholder: "", pattern: "", multi: false, prefix: "", join: "", default: "" });
+          extractsDetails.open = true;
+          renderExtracts();
+          syncPlaceholders();
+          onRuleEdited();
+        },
+      }, t("tools.extracts.add"));
+      extractsList.replaceChildren(...cards, addExBtn);
+    };
+    renderExtracts();
+    syncPlaceholders();
+
+    // Parameters mapping tree (Client key → Upstream key + description)
+    const paramsTitle = h("h3");
+    const paramsWrap = h("div");
+
+    const checkLevelDuplicates = (entries, errBox) => {
+      const seenClient = new Set();
+      const seenUp = new Set();
+      const errs = [];
+      for (const e of entries) {
+        const ck = e.clientKey;
+        if (ck.trim()) {
+          if (seenClient.has(ck)) errs.push(t("tools.params.dup_client_inline", { key: ck }));
+          seenClient.add(ck);
+        }
+        const uk = e.name;
+        if (uk.trim()) {
+          if (seenUp.has(uk)) errs.push(t("tools.params.dup_upstream", { key: uk }));
+          seenUp.add(uk);
+        }
+      }
+      errBox.textContent = errs.join(" · ");
+      errBox.hidden = errs.length === 0;
+    };
+
+    const renderParamLevel = (entries, depth) => {
+      const frag = document.createDocumentFragment();
+      const levelErr = h("div", { class: "tools-param-error", hidden: true });
+      frag.append(levelErr);
+      const syncLevel = () => {
+        checkLevelDuplicates(entries, levelErr);
+        paramsTitle.textContent = t("tools.params", { count: countParamEntries(d.params) });
+        onRuleEdited();
+      };
+      entries.forEach((entry, idx) => {
+        const ckInput = h("input", { class: "mono", value: entry.clientKey, placeholder: t("tools.params.client_key") });
+        const ukInput = h("input", { class: "mono", value: entry.name, placeholder: t("tools.params.upstream_key") });
+        const descInput = h("textarea", { rows: 1, class: "tools-param-desc", placeholder: t("tools.params.description") });
+        descInput.value = entry.description;
+        ckInput.addEventListener("input", () => { entry.clientKey = ckInput.value; syncLevel(); });
+        ukInput.addEventListener("input", () => { entry.name = ukInput.value; syncLevel(); });
+        descInput.addEventListener("input", () => { entry.description = descInput.value; onRuleEdited(); });
+        const addNestedBtn = h("button", {
+          type: "button",
+          onclick: () => {
+            entry.props.push({ clientKey: "", name: "", description: "", props: [] });
+            renderParams();
+            onRuleEdited();
+          },
+        }, t("tools.params.add_nested"));
+        const rmBtn = h("button", {
+          type: "button",
+          class: "danger",
+          onclick: () => {
+            entries.splice(idx, 1);
+            renderParams();
+            onRuleEdited();
+          },
+        }, t("common.remove"));
+        frag.append(h("div", { class: "tools-param-row" },
+          ckInput,
+          h("span", { class: "tools-param-arrow" }, "→"),
+          ukInput,
+          descInput,
+          h("div", { class: "tools-param-actions" }, addNestedBtn, rmBtn)));
+        if (entry.props.length > 0) {
+          frag.append(h("div", { class: "tools-param-children" }, renderParamLevel(entry.props, depth + 1)));
+        }
+      });
+      checkLevelDuplicates(entries, levelErr);
+      return frag;
+    };
+
+    const renderParams = () => {
+      paramsTitle.textContent = t("tools.params", { count: countParamEntries(d.params) });
+      if (d.params.length === 0) {
+        paramsWrap.replaceChildren(h("p", { class: "muted tools-params-empty" }, t("tools.params.none")));
+        return;
+      }
+      paramsWrap.replaceChildren(
+        h("div", { class: "tools-param-head" },
+          h("span", {}, t("tools.params.client_key")),
+          h("span", {}),
+          h("span", {}, t("tools.params.upstream_key")),
+          h("span", {}, t("tools.params.description")),
+          h("span", {})),
+        renderParamLevel(d.params, 0));
+    };
+
+    const addParamBtn = h("button", {
+      type: "button",
+      onclick: () => {
+        d.params.push({ clientKey: "", name: "", description: "", props: [] });
+        renderParams();
+        onRuleEdited();
+      },
+    }, t("tools.params.add"));
+    renderParams();
+
+    const compareCard = h("div", { class: "card" },
+      h("div", { class: "tools-compare-grid" },
+        h("div", { class: "tools-col-head tools-col-client" }, t("tools.col.client")),
+        h("div", { class: "tools-arrow-cell tools-col-head-arrow" }, "→"),
+        h("div", { class: "tools-col-head tools-col-upstream" }, t("tools.col.upstream")),
+
+        h("div", { class: "tools-pane" },
+          h("label", {}, t("tools.client_name"), clientNameInput)),
+        h("div", { class: "tools-arrow-cell" }, "→"),
+        h("div", { class: "tools-pane" },
+          h("label", {}, t("tools.upstream_name"),
+            h("div", { class: "tools-name-row" }, upstreamNameInput, nameBadge))),
+
+        h("div", { class: "tools-pane" },
+          h("label", {}, t("tools.match_descriptions"), matchDescsArea),
+          h("div", { class: "tools-two-col" },
+            h("label", {}, t("tools.required_props"), reqPropsInput),
+            h("label", {}, t("tools.disallowed_props"), disPropsInput)),
+          extractsDetails),
+        h("div", { class: "tools-arrow-cell" }, "→"),
+        h("div", { class: "tools-pane" },
+          h("label", {}, t("tools.upstream_description"), upstreamDescArea),
+          placeholderBar)),
+
+      h("div", { class: "tools-section-head" }, paramsTitle, addParamBtn),
+      paramsWrap);
+
+    // ---- Live rewrite preview card ----
+    const previewInput = h("textarea", { rows: 14, spellcheck: "false" });
+    let sampleDirty = false;
+    previewInput.value = prettyJSON(sampleToolForDraft(d));
+    syncPreviewSample = () => {
+      if (!sampleDirty) previewInput.value = prettyJSON(sampleToolForDraft(d));
+    };
+    const previewStatus = h("span", { class: "sub" });
+    const previewOut = h("pre", { class: "blk-text tools-preview-out" });
+    const wrapDisabledNote = currentSettings && !currentSettings.wrap_harness_tools
+      ? h("p", { class: "sub warn tools-preview-note" }, t("tools.preview.disabled"))
+      : null;
+
+    const runPreview = async () => {
+      cancelPreview();
+      if (!previewDetails.open || !previewDetails.isConnected) return;
+      const mySeq = previewSeq;
+      let parsed;
+      try { parsed = JSON.parse(previewInput.value); }
+      catch (err) {
+        previewStatus.className = "sub bad";
+        previewStatus.textContent = t("tools.preview.invalid", { error: err.message });
+        previewOut.textContent = "";
+        return;
+      }
+      const tools = Array.isArray(parsed) ? parsed : [parsed];
+      let wrappers;
+      try { wrappers = drafts.map(x => fromDraftWrapper(x, true)); }
+      catch (err) {
+        previewStatus.className = "sub bad";
+        previewStatus.textContent = err.message;
+        previewOut.textContent = "";
+        return;
+      }
+      previewCtl = new AbortController();
+      const myCtl = previewCtl;
+      try {
+        const res = await api("POST", "tools/preview", {
+          wrap_harness_tools: currentSettings ? currentSettings.wrap_harness_tools : true,
+          refuse_harness_tools: currentSettings ? currentSettings.refuse_harness_tools : true,
+          tool_wrappers: wrappers,
+          tool_signatures: currentSettings ? currentSettings.tool_signatures : [],
+          tools,
+        }, { signal: myCtl.signal });
+        if (mySeq !== previewSeq || !previewDetails.isConnected) return;
+        const wrapped = (res.statuses || []).filter(x => x.status === "wrapped").length;
+        const incomplete = (res.statuses || []).filter(x => x.status === "incomplete").length;
+        const passthrough = (res.statuses || []).filter(x => x.status === "passthrough").length;
+        if (res.refused) {
+          previewStatus.className = "sub bad";
+          previewStatus.textContent = t("tools.preview.refused", { reason: res.refusal_msg || "" });
+        } else if (incomplete > 0) {
+          previewStatus.className = "sub warn";
+          previewStatus.textContent = t("tools.preview.ok_incomplete", { wrapped, incomplete, passthrough });
+        } else {
+          previewStatus.className = "sub ok";
+          previewStatus.textContent = t("tools.preview.ok", { wrapped, passthrough });
+        }
+        previewOut.textContent = prettyJSON(res.upstream || []);
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+        if (mySeq !== previewSeq || !previewDetails.isConnected) return;
+        previewStatus.className = "sub bad";
+        previewStatus.textContent = err.message;
+        previewOut.textContent = "";
+      } finally {
+        if (previewCtl === myCtl) previewCtl = null;
+      }
+    };
+
+    const schedulePreview = () => {
+      cancelPreview();
+      if (!previewOpen) return;
+      previewTimer = setTimeout(runPreview, 250);
+    };
+    triggerPreview = schedulePreview;
+
+    previewInput.addEventListener("input", () => {
+      sampleDirty = true;
+      schedulePreview();
+    });
+    const resetSampleBtn = h("button", {
+      type: "button",
+      onclick: () => {
+        sampleDirty = false;
+        previewInput.value = prettyJSON(sampleToolForDraft(d));
+        runPreview();
+      },
+    }, t("tools.preview.reset_sample"));
+
+    const previewDetails = h("details", { class: "card fold", open: previewOpen },
+      h("summary", {}, t("tools.preview")),
+      h("p", { class: "muted tools-preview-note" }, t("tools.preview.note")),
+      wrapDisabledNote,
+      h("div", { class: "row" }, resetSampleBtn, previewStatus),
+      h("div", { class: "tools-preview-split" },
+        h("div", { class: "tools-preview-pane" },
+          h("span", { class: "sub" }, t("tools.preview.input")),
+          previewInput),
+        h("div", { class: "tools-preview-pane" },
+          h("span", { class: "sub" }, t("tools.preview.output")),
+          previewOut)));
+    previewDetails.addEventListener("toggle", () => {
+      previewOpen = previewDetails.open;
+      if (previewOpen) runPreview();
+      else cancelPreview();
+    });
+    if (previewOpen) runPreview();
+
+    mainPane.replaceChildren(metaCard, compareCard, previewDetails);
+  }
+
+  function loadIntoDrafts(settingsData, keepID) {
+    loaded = true;
+    hasConflict = false;
+    currentSettings = settingsData;
+    savedWrappers = settingsData.tool_wrappers || [];
+    defaultByID = new Map(((settingsData.defaults && settingsData.defaults.tool_wrappers) || []).map(w => [w.id, w]));
+    drafts = savedWrappers.map(w => toDraft(w, savedDraftCanon(w), w.id));
+    const targetID = keepID !== undefined ? keepID : initialID;
+    initialID = "";
+    const matched = targetID ? drafts.find(d => d.id === targetID) : null;
+    selectedUID = matched ? matched._uid : (drafts[0] ? drafts[0]._uid : null);
+    syncHarnessOptions();
+    renderSidebar();
+    updateHash(selectedDraft());
+    renderMain();
+    syncToolbar();
+  }
+
+  searchInput.addEventListener("input", () => {
+    filterText = searchInput.value;
+    renderSidebar();
+  });
+  harnessSelect.addEventListener("change", () => {
+    filterHarness = harnessSelect.value;
+    renderSidebar();
+  });
+  addBtn.addEventListener("click", () => {
+    if (!loaded || saving) return;
+    const used = new Set(drafts.map(x => x.id.trim()));
+    let id = "custom/new_tool";
+    let n = 2;
+    while (used.has(id)) id = `custom/new_tool_${n++}`;
+    const item = toDraft({
+      id,
+      harness: filterHarness || "custom",
+      client_name: "",
+      name: "",
+      description: "",
+      params: {},
+    }, null, null);
+    drafts.unshift(item);
+    selectedUID = item._uid;
+    syncHarnessOptions();
+    renderSidebar();
+    updateHash(item);
+    renderMain();
+    syncToolbar();
+  });
+  discardBtn.addEventListener("click", () => {
+    if (!loaded || saving || !currentSettings) return;
+    const cur = selectedDraft();
+    const keep = cur ? (cur._origId ?? cur.id) : "";
+    if (!hasConflict) {
+      loadIntoDrafts(currentSettings, keep);
+      return;
+    }
+    guarded(async () => {
+      saving = true;
+      syncToolbar();
+      try {
+        const latest = await api("GET", "settings", undefined, { signal: loadCtl.signal });
+        if (disposed) return;
+        loadIntoDrafts(latest, keep);
+      } finally {
+        if (!disposed) {
+          saving = false;
+          syncToolbar();
+        }
+      }
+    });
+  });
+  saveBtn.addEventListener("click", () => {
+    if (!loaded || saving) return;
+    guarded(async () => {
+      const nextWrappers = drafts.map(d => fromDraftWrapper(d, true));
+      saving = true;
+      syncToolbar();
+      try {
+        const saved = await api("PUT", "tools/wrappers", {
+          expected: savedWrappers,
+          tool_wrappers: nextWrappers,
+        });
+        if (disposed) return;
+        const cur = selectedDraft();
+        toast(t("common.saved"));
+        loadIntoDrafts(saved, cur ? cur.id : "");
+      } catch (err) {
+        if (disposed) return;
+        if (err && err.status === 409) hasConflict = true;
+        throw err;
+      } finally {
+        if (!disposed) {
+          saving = false;
+          syncToolbar();
+        }
+      }
+    });
+  });
+
+  const onBeforeUnload = event => {
+    if (loaded && countUnsavedChanges() > 0) {
+      event.preventDefault();
+      event.returnValue = "";
+    }
+  };
+  window.addEventListener("beforeunload", onBeforeUnload);
+  beforeLeave = () => !loaded || countUnsavedChanges() === 0 || window.confirm(t("tools.leave_confirm"));
+
+  guarded(async () => {
+    const s = await api("GET", "settings", undefined, { signal: loadCtl.signal });
+    if (disposed || loadCtl.signal.aborted) return;
+    loadIntoDrafts(s, initialID);
+  });
+
+  return () => {
+    disposed = true;
+    window.removeEventListener("beforeunload", onBeforeUnload);
+    loadCtl.abort();
+    cancelPreview();
+  };
 };
 
 views.user = (container, initialData) => {

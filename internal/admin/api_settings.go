@@ -76,6 +76,49 @@ func (h *Handler) putSettings(w http.ResponseWriter, r *http.Request) {
 	h.getSettings(w, r)
 }
 
+type putToolWrappersRequest struct {
+	Expected     json.RawMessage `json:"expected"`
+	ToolWrappers json.RawMessage `json:"tool_wrappers"`
+}
+
+func (h *Handler) putToolWrappers(w http.ResponseWriter, r *http.Request) {
+	var req putToolWrappersRequest
+	if !decodeJSONLimit(w, r, &req, 2*maxSettingsBodyBytes) {
+		return
+	}
+	if len(req.ToolWrappers) > maxSettingsBodyBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+		return
+	}
+	if len(bytes.TrimSpace(req.ToolWrappers)) == 0 || isExplicitNull(req.ToolWrappers) {
+		writeError(w, http.StatusBadRequest, "tool_wrappers is required")
+		return
+	}
+	next := []toolwrap.Wrapper{}
+	if err := json.Unmarshal(req.ToolWrappers, &next); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid tool_wrappers: "+err.Error())
+		return
+	}
+	var expected []toolwrap.Wrapper
+	if len(bytes.TrimSpace(req.Expected)) > 0 {
+		if isExplicitNull(req.Expected) {
+			writeError(w, http.StatusBadRequest, "expected cannot be null")
+			return
+		}
+		expected = []toolwrap.Wrapper{}
+		if err := json.Unmarshal(req.Expected, &expected); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid expected: "+err.Error())
+			return
+		}
+	}
+	if err := h.control.UpdateToolWrappers(r.Context(), expected, next); err != nil {
+		h.fail(w, "update tool wrappers", err)
+		return
+	}
+	h.audit(r, "settings_changed", "")
+	h.getSettings(w, r)
+}
+
 type toolPreviewRequest struct {
 	WrapHarnessTools   *bool             `json:"wrap_harness_tools"`
 	RefuseHarnessTools *bool             `json:"refuse_harness_tools"`

@@ -96,6 +96,7 @@ func New(cfg Config) *Handler {
 
 	h.mux.HandleFunc("GET /admin/api/settings", h.authed(h.getSettings))
 	h.mux.HandleFunc("PUT /admin/api/settings", h.authed(h.putSettings))
+	h.mux.HandleFunc("PUT /admin/api/tools/wrappers", h.authed(h.putToolWrappers))
 	h.mux.HandleFunc("POST /admin/api/tools/preview", h.authed(h.previewTools))
 
 	h.mux.HandleFunc("GET /admin/api/accounts", h.authed(h.listAccounts))
@@ -362,9 +363,12 @@ func (h *Handler) internalError(w http.ResponseWriter, what string, err error) {
 // missing rows are shown, anything else is internal.
 func (h *Handler) fail(w http.ResponseWriter, what string, err error) {
 	var input *control.InputError
+	var conflict *control.ConflictError
 	switch {
 	case errors.As(err, &input):
 		writeError(w, http.StatusBadRequest, input.Message)
+	case errors.As(err, &conflict):
+		writeError(w, http.StatusConflict, conflict.Message)
 	case errors.Is(err, store.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not found")
 	default:

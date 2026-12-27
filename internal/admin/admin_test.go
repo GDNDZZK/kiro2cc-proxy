@@ -2484,3 +2484,62 @@ func TestToolWrapSettingsAndPreviewAPI(t *testing.T) {
 		t.Fatalf("large Chat Completions preview = %d %s", prChat.status, prChat.raw)
 	}
 }
+
+func TestPutToolWrappersAtomicAndConflict(t *testing.T) {
+	e := newEnv(t)
+	if err := SetPassword(context.Background(), e.st, testPassword); err != nil {
+		t.Fatal(err)
+	}
+	c := e.client("203.0.113.1")
+	c.login(testPassword)
+
+	initial := c.do("GET", "/admin/api/settings", nil, nil)
+	if initial.status != http.StatusOK {
+		t.Fatalf("GET settings = %d %s", initial.status, initial.raw)
+	}
+	origWrappers := initial.body["tool_wrappers"]
+
+	// Change an unrelated setting (retention_days) separately.
+	base := maps.Clone(initial.body)
+	delete(base, "defaults")
+	base["retention_days"] = 123
+	if rr := c.do("PUT", "/admin/api/settings", base, nil); rr.status != http.StatusOK {
+		t.Fatalf("PUT settings retention_days = %d %s", rr.status, rr.raw)
+	}
+
+	// Update only tool_wrappers with matching expected: succeeds and keeps retention_days=123.
+	custom := []map[string]any{{
+		"id": "custom/read", "harness": "custom", "client_name": "read",
+		"name": "doc_read", "description": "Read a file.",
+	}}
+	up := c.do("PUT", "/admin/api/tools/wrappers", map[string]any{
+		"expected":      origWrappers,
+		"tool_wrappers": custom,
+	}, nil)
+	if up.status != http.StatusOK {
+		t.Fatalf("PUT tools/wrappers = %d %s, want 200", up.status, up.raw)
+	}
+	if got := e.ctl.Settings().RetentionDays; got != 123 {
+		t.Fatalf("retention_days clobbered: got %d, want 123", got)
+	}
+	if got := e.ctl.Settings().ToolWrappers; len(got) != 1 || got[0].ID != "custom/read" {
+		t.Fatalf("tool_wrappers not updated: %+v", got)
+	}
+
+	// Reusing stale expected fails with 409 Conflict without overwriting custom/read.
+	conflict := c.do("PUT", "/admin/api/tools/wrappers", map[string]any{
+		"expected":      origWrappers,
+		"tool_wrappers": []any{},
+	}, nil)
+	if conflict.status != http.StatusConflict {
+		t.Fatalf("stale expected = %d %s, want 409", conflict.status, conflict.raw)
+	}
+	if got := e.ctl.Settings().ToolWrappers; len(got) != 1 || got[0].ID != "custom/read" {
+		t.Fatalf("conflict mutated stored wrappers: %+v", got)
+	}
+
+	// Missing/null tool_wrappers rejected with 400.
+	if rr := c.do("PUT", "/admin/api/tools/wrappers", map[string]any{"tool_wrappers": nil}, nil); rr.status != http.StatusBadRequest {
+		t.Fatalf("null tool_wrappers = %d %s, want 400", rr.status, rr.raw)
+	}
+}
