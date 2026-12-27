@@ -119,6 +119,46 @@ func (h *Handler) putToolWrappers(w http.ResponseWriter, r *http.Request) {
 	h.getSettings(w, r)
 }
 
+func (h *Handler) getToolReferences(w http.ResponseWriter, r *http.Request) {
+	refs, err := h.control.ToolReferences(r.Context())
+	if err != nil {
+		h.fail(w, "get tool references", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, refs)
+}
+
+type putToolReferencesRequest struct {
+	Upsert map[string]json.RawMessage `json:"upsert"`
+	Delete []string                   `json:"delete"`
+}
+
+func (h *Handler) putToolReferences(w http.ResponseWriter, r *http.Request) {
+	var req putToolReferencesRequest
+	if !decodeJSONLimit(w, r, &req, maxSettingsBodyBytes) {
+		return
+	}
+	upsert := make(map[string]conv.ToolSpec, len(req.Upsert))
+	for id, raw := range req.Upsert {
+		if isExplicitNull(raw) {
+			writeError(w, http.StatusBadRequest, "tool reference "+id+" cannot be null")
+			return
+		}
+		spec, err := decodeToolSpec(raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid tool reference "+id+": "+err.Error())
+			return
+		}
+		upsert[id] = spec
+	}
+	refs, err := h.control.PatchToolReferences(r.Context(), upsert, req.Delete)
+	if err != nil {
+		h.fail(w, "update tool references", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, refs)
+}
+
 type toolPreviewRequest struct {
 	WrapHarnessTools   *bool             `json:"wrap_harness_tools"`
 	RefuseHarnessTools *bool             `json:"refuse_harness_tools"`
@@ -186,39 +226,46 @@ func (h *Handler) previewTools(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, toolPreviewResponse{Input: tools, PreviewResult: res})
 }
 
+func decodeToolSpec(raw json.RawMessage) (conv.ToolSpec, error) {
+	var envelope struct {
+		Type        string          `json:"type"`
+		Name        string          `json:"name"`
+		Description string          `json:"description"`
+		Parameters  json.RawMessage `json:"parameters"`
+		Function    *struct {
+			Name        string          `json:"name"`
+			Description string          `json:"description"`
+			Parameters  json.RawMessage `json:"parameters"`
+		} `json:"function"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return conv.ToolSpec{}, err
+	}
+	if envelope.Function != nil {
+		return conv.ToolSpec{
+			Name:        envelope.Function.Name,
+			Description: envelope.Function.Description,
+			Parameters:  envelope.Function.Parameters,
+		}, nil
+	}
+	return conv.ToolSpec{
+		Name:        envelope.Name,
+		Description: envelope.Description,
+		Parameters:  envelope.Parameters,
+	}, nil
+}
+
 // decodePreviewTools accepts flattened conv.ToolSpec objects as well as
 // OpenAI Chat Completions ({type:"function", function:{...}}) and Responses
 // ({type:"function", name, description, parameters}) tool definitions.
 func decodePreviewTools(raws []json.RawMessage) ([]conv.ToolSpec, error) {
 	out := make([]conv.ToolSpec, 0, len(raws))
 	for i, raw := range raws {
-		var envelope struct {
-			Type        string          `json:"type"`
-			Name        string          `json:"name"`
-			Description string          `json:"description"`
-			Parameters  json.RawMessage `json:"parameters"`
-			Function    *struct {
-				Name        string          `json:"name"`
-				Description string          `json:"description"`
-				Parameters  json.RawMessage `json:"parameters"`
-			} `json:"function"`
-		}
-		if err := json.Unmarshal(raw, &envelope); err != nil {
+		spec, err := decodeToolSpec(raw)
+		if err != nil {
 			return nil, errors.New("invalid tools[" + strconv.Itoa(i) + "]: " + err.Error())
 		}
-		if envelope.Function != nil {
-			out = append(out, conv.ToolSpec{
-				Name:        envelope.Function.Name,
-				Description: envelope.Function.Description,
-				Parameters:  envelope.Function.Parameters,
-			})
-			continue
-		}
-		out = append(out, conv.ToolSpec{
-			Name:        envelope.Name,
-			Description: envelope.Description,
-			Parameters:  envelope.Parameters,
-		})
+		out = append(out, spec)
 	}
 	return out, nil
 }

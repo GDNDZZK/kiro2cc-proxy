@@ -97,6 +97,8 @@ func New(cfg Config) *Handler {
 	h.mux.HandleFunc("GET /admin/api/settings", h.authed(h.getSettings))
 	h.mux.HandleFunc("PUT /admin/api/settings", h.authed(h.putSettings))
 	h.mux.HandleFunc("PUT /admin/api/tools/wrappers", h.authed(h.putToolWrappers))
+	h.mux.HandleFunc("GET /admin/api/tools/references", h.authed(h.getToolReferences))
+	h.mux.HandleFunc("PUT /admin/api/tools/references", h.authed(h.putToolReferences))
 	h.mux.HandleFunc("POST /admin/api/tools/preview", h.authed(h.previewTools))
 
 	h.mux.HandleFunc("GET /admin/api/accounts", h.authed(h.listAccounts))

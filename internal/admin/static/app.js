@@ -3561,7 +3561,133 @@ function sampleExtractLines(extracts) {
   return lines;
 }
 
-function sampleToolForDraft(d) {
+let builtinToolRefsPromise = null;
+
+function loadBuiltinToolRefs() {
+  if (!builtinToolRefsPromise) {
+    builtinToolRefsPromise = fetch("tool_refs.json", { credentials: "same-origin" })
+      .then(r => {
+        if (!r.ok) throw new Error(`tool_refs.json: ${r.status}`);
+        return r.json();
+      })
+      .catch(() => {
+        builtinToolRefsPromise = null;
+        return {};
+      });
+  }
+  return builtinToolRefsPromise;
+}
+
+function normalizeImportedTool(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("each tool must be a JSON object");
+  }
+  const src = raw.function && typeof raw.function === "object" && !Array.isArray(raw.function) ? raw.function : raw;
+  const name = typeof src.name === "string" ? src.name : "";
+  const description = typeof src.description === "string" ? src.description : "";
+  if (!name.trim() && !description.trim()) {
+    throw new Error("tool must include a name or description");
+  }
+  const out = { name, description };
+  if (src.parameters !== undefined && src.parameters !== null) {
+    if (typeof src.parameters !== "object" || Array.isArray(src.parameters)) {
+      throw new Error(`tool "${name || "?"}": parameters must be a JSON object`);
+    }
+    out.parameters = JSON.parse(JSON.stringify(src.parameters));
+  }
+  return out;
+}
+
+function parseImportedTools(text) {
+  const trimmed = text.trim();
+  if (!trimmed) throw new Error(t("tools.import.empty"));
+  let parsed;
+  try { parsed = JSON.parse(trimmed); }
+  catch (err) { throw new Error(t("tools.import.invalid", { error: err.message })); }
+  const list = Array.isArray(parsed) ? parsed : [parsed];
+  if (list.length === 0) throw new Error(t("tools.import.empty"));
+  try { return list.map(normalizeImportedTool); }
+  catch (err) { throw new Error(t("tools.import.invalid", { error: err.message })); }
+}
+
+function schemaNestedProps(propSchema) {
+  if (!propSchema || typeof propSchema !== "object") return null;
+  if (propSchema.properties && typeof propSchema.properties === "object") return propSchema;
+  if (propSchema.items && typeof propSchema.items === "object" && propSchema.items.properties) return propSchema.items;
+  for (const branchKey of ["anyOf", "oneOf"]) {
+    if (!Array.isArray(propSchema[branchKey])) continue;
+    for (const branch of propSchema[branchKey]) {
+      const nested = schemaNestedProps(branch);
+      if (nested) return nested;
+    }
+  }
+  return null;
+}
+
+function extractSchemaParams(schema) {
+  const out = new Map();
+  if (!schema || typeof schema !== "object" || !schema.properties || typeof schema.properties !== "object") {
+    return out;
+  }
+  const reqSet = new Set(Array.isArray(schema.required) ? schema.required : []);
+  for (const key of Object.keys(schema.properties)) {
+    const prop = schema.properties[key];
+    if (!prop || typeof prop !== "object") continue;
+    const type = Array.isArray(prop.type) ? prop.type.join("|") : (typeof prop.type === "string" ? prop.type : "");
+    const description = typeof prop.description === "string" ? prop.description : "";
+    const nestedSchema = schemaNestedProps(prop);
+    out.set(key, {
+      type,
+      description,
+      required: reqSet.has(key),
+      props: nestedSchema ? extractSchemaParams(nestedSchema) : new Map(),
+    });
+  }
+  return out;
+}
+
+function buildParamEntriesFromSchema(paramMap) {
+  const out = [];
+  for (const [key, info] of paramMap.entries()) {
+    out.push({
+      clientKey: key,
+      name: key,
+      description: "",
+      props: buildParamEntriesFromSchema(info.props),
+    });
+  }
+  return out;
+}
+
+function findMissingRefParams(entries, refParamMap, prefix = "") {
+  const missing = [];
+  if (!refParamMap || refParamMap.size === 0) return missing;
+  const byKey = new Map(entries.map(e => [e.clientKey, e]));
+  for (const [key, info] of refParamMap.entries()) {
+    const path = prefix ? `${prefix}.${key}` : key;
+    const existing = byKey.get(key);
+    if (!existing) {
+      missing.push({ path, key, info, targetEntries: entries });
+    } else if (info.props.size > 0) {
+      missing.push(...findMissingRefParams(existing.props, info.props, path));
+    }
+  }
+  return missing;
+}
+
+function canonToolSpec(spec) {
+  if (!spec) return "";
+  return JSON.stringify({
+    name: spec.name || "",
+    description: spec.description || "",
+    parameters: spec.parameters ?? null,
+  });
+}
+
+function sampleToolForDraft(d, refSpec) {
+  if (refSpec && (refSpec.name || refSpec.description)) {
+    return [refSpec];
+  }
   const extractLines = sampleExtractLines(d.extracts);
   const extractJoined = extractLines.join("\n").toLowerCase();
   const lines = d.match_descriptions.filter(s => s.trim() && !extractJoined.includes(s.toLowerCase()));
@@ -3602,6 +3728,8 @@ views.tools = (container, ...rawArgs) => {
   let hasConflict = false;
   let currentSettings = null;
   let savedWrappers = [];
+  let builtinRefs = {};
+  let savedUserRefs = {};
   let defaultByID = new Map();
   let drafts = [];
   let selectedUID = null;
@@ -3616,10 +3744,13 @@ views.tools = (container, ...rawArgs) => {
   let triggerPreview = () => {};
   const loadCtl = new AbortController();
 
-  const toDraft = (w, savedCanon, origId = null) => ({
+  const toDraft = (w, savedCanon, origId = null, savedRef = null) => ({
     _uid: nextUID++,
     _savedCanon: savedCanon,
     _origId: origId,
+    _savedRef: savedRef,
+    _refState: "inherit",
+    _customRef: null,
     id: w.id || "",
     harness: w.harness || "",
     client_name: w.client_name || "",
@@ -3641,6 +3772,68 @@ views.tools = (container, ...rawArgs) => {
 
   const savedDraftCanon = w => canonDraftWrapper(toDraft(w, null));
 
+  function effectiveRef(d) {
+    if (d._refState === "custom") return { spec: d._customRef, source: "custom" };
+    if (d._refState === "cleared") {
+      return Object.hasOwn(builtinRefs, d.id)
+        ? { spec: builtinRefs[d.id], source: "builtin" }
+        : { spec: null, source: "" };
+    }
+    if (d._savedRef) return { spec: d._savedRef, source: "custom" };
+    if (Object.hasOwn(builtinRefs, d.id)) return { spec: builtinRefs[d.id], source: "builtin" };
+    return { spec: null, source: "" };
+  }
+
+  function isDraftRefDirty(d) {
+    if (d._refState === "custom") {
+      return canonToolSpec(d._customRef) !== canonToolSpec(d._savedRef);
+    }
+    if (d._refState === "cleared") {
+      return d._savedRef !== null;
+    }
+    return Boolean(d._savedRef && d._origId && d._origId !== d.id);
+  }
+
+  function collectRefPatch() {
+    const upsert = Object.create(null);
+    const claimed = new Set();
+    const pendingDeletes = new Set();
+
+    for (const d of drafts) {
+      const id = d.id;
+      if (d._refState === "custom" && id.trim()) {
+        claimed.add(id);
+        const existing = Object.hasOwn(savedUserRefs, id) ? savedUserRefs[id] : null;
+        if (canonToolSpec(d._customRef) !== canonToolSpec(existing)) {
+          upsert[id] = d._customRef;
+        }
+        if (d._origId && d._origId !== id && Object.hasOwn(savedUserRefs, d._origId)) {
+          pendingDeletes.add(d._origId);
+        }
+      } else if (d._refState === "cleared") {
+        if (d._origId && Object.hasOwn(savedUserRefs, d._origId)) {
+          pendingDeletes.add(d._origId);
+        }
+      } else if (d._savedRef && id.trim()) {
+        claimed.add(id);
+        if (d._origId && d._origId !== id) {
+          upsert[id] = d._savedRef;
+          if (Object.hasOwn(savedUserRefs, d._origId)) pendingDeletes.add(d._origId);
+        }
+      }
+    }
+
+    const activeOrigIDs = new Set(drafts.map(d => d._origId).filter(Boolean));
+    for (const savedId of Object.keys(savedUserRefs)) {
+      if (!activeOrigIDs.has(savedId) && !claimed.has(savedId)) {
+        pendingDeletes.add(savedId);
+      }
+    }
+    for (const id of claimed) pendingDeletes.delete(id);
+
+    return { upsert, del: [...pendingDeletes] };
+  }
+
   const statusText = h("span", { class: "sub" }, t("tools.loading"));
   const discardBtn = h("button", { type: "button", disabled: true }, t("tools.discard"));
   const saveBtn = h("button", { type: "button", class: "primary", disabled: true }, t("common.save"));
@@ -3653,9 +3846,13 @@ views.tools = (container, ...rawArgs) => {
   const searchInput = h("input", { type: "search", placeholder: t("tools.search"), disabled: true });
   const harnessSelect = h("select", { disabled: true });
   const addBtn = h("button", { type: "button", disabled: true }, t("tools.add"));
+  const importBtn = h("button", { type: "button", disabled: true }, t("tools.import_json"));
   const listBox = h("div", { class: "tools-list" });
   const sidebar = h("aside", { class: "card tools-sidebar" },
-    h("div", { class: "tools-sidebar-controls" }, searchInput, harnessSelect, addBtn),
+    h("div", { class: "tools-sidebar-controls" },
+      searchInput,
+      harnessSelect,
+      h("div", { class: "tools-sidebar-btns" }, addBtn, importBtn)),
     listBox);
   const mainPane = h("section", { class: "tools-main" },
     h("div", { class: "card" }, h("p", { class: "muted tools-empty-msg" }, t("tools.loading"))));
@@ -3663,16 +3860,145 @@ views.tools = (container, ...rawArgs) => {
   const workspace = h("fieldset", { class: "tools-fieldset", disabled: true },
     h("div", { class: "tools-layout" }, sidebar, mainPane));
 
-  container.append(topBar, harnessDatalist, workspace);
+  // ---- Import / reference JSON dialog ----
+  const dialogTitle = h("h2");
+  const dialogNote = h("p", { class: "muted tools-empty-msg" });
+  const dialogHarnessInput = h("input", { list: "tools-harnesses", placeholder: "custom" });
+  const dialogHarnessLabel = h("label", {}, t("tools.harness"), dialogHarnessInput);
+  const dialogArea = h("textarea", { rows: 12, spellcheck: "false" });
+  const dialogStatus = h("div", { class: "sub" });
+  const dialogCancelBtn = h("button", { type: "button" }, t("common.cancel"));
+  const dialogSubmitBtn = h("button", { type: "button", class: "primary" });
+  const importDialog = h("dialog", { class: "tools-dialog" },
+    h("div", { class: "tools-dialog-body" },
+      dialogTitle,
+      dialogNote,
+      dialogHarnessLabel,
+      h("label", {}, t("tools.import.json"), dialogArea),
+      dialogStatus,
+      h("div", { class: "tools-dialog-actions" }, dialogCancelBtn, dialogSubmitBtn)));
+
+  let dialogMode = "new"; // "new" | "ref"
+  let dialogTargetUID = null;
+
+  function validateDialogInput() {
+    let tools;
+    try {
+      tools = parseImportedTools(dialogArea.value);
+    } catch (err) {
+      dialogStatus.className = "sub bad";
+      dialogStatus.textContent = err.message;
+      dialogSubmitBtn.disabled = true;
+      return null;
+    }
+    if (dialogMode === "ref" && tools.length !== 1) {
+      dialogStatus.className = "sub bad";
+      dialogStatus.textContent = t("tools.import.single_only");
+      dialogSubmitBtn.disabled = true;
+      return null;
+    }
+    dialogStatus.className = "sub ok";
+    dialogStatus.textContent = t("tools.import.found", {
+      count: tools.length,
+      names: tools.map(x => x.name || "?").join(", "),
+    });
+    dialogSubmitBtn.disabled = false;
+    return tools;
+  }
+
+  function openImportDialog(mode, targetDraft) {
+    if (!loaded || saving) return;
+    dialogMode = mode;
+    dialogTargetUID = targetDraft ? targetDraft._uid : null;
+    if (mode === "new") {
+      dialogTitle.textContent = t("tools.import.title_new");
+      dialogNote.textContent = t("tools.import.note_new");
+      dialogSubmitBtn.textContent = t("tools.import.submit_new");
+      dialogHarnessLabel.hidden = false;
+      dialogHarnessInput.value = filterHarness || "custom";
+      dialogArea.value = "";
+    } else {
+      dialogTitle.textContent = t("tools.import.title_ref");
+      dialogNote.textContent = t("tools.import.note_ref");
+      dialogSubmitBtn.textContent = t("tools.import.submit_ref");
+      dialogHarnessLabel.hidden = true;
+      const curRef = targetDraft ? effectiveRef(targetDraft).spec : null;
+      dialogArea.value = curRef ? prettyJSON(curRef) : "";
+    }
+    validateDialogInput();
+    importDialog.showModal();
+    dialogArea.focus();
+  }
+
+  dialogArea.addEventListener("input", validateDialogInput);
+  dialogCancelBtn.addEventListener("click", () => importDialog.close());
+  dialogSubmitBtn.addEventListener("click", () => {
+    const tools = validateDialogInput();
+    if (!tools) return;
+    if (dialogMode === "ref") {
+      const target = drafts.find(d => d._uid === dialogTargetUID);
+      if (!target) { importDialog.close(); return; }
+      target._refState = "custom";
+      target._customRef = tools[0];
+      importDialog.close();
+      syncSidebarItem(target);
+      renderMain();
+      syncToolbar();
+      return;
+    }
+    const harness = dialogHarnessInput.value.trim() || "custom";
+    const usedIDs = new Set(drafts.map(x => x.id));
+    const added = [];
+    for (const spec of tools) {
+      const baseSlug = (spec.name || "tool").trim() || "tool";
+      const prefix = harness.toLowerCase().replace(/[^a-z0-9._-]+/g, "-") || "custom";
+      let id = `${prefix}/${baseSlug}`;
+      let n = 2;
+      while (usedIDs.has(id)) id = `${prefix}/${baseSlug}_${n++}`;
+      usedIDs.add(id);
+
+      const paramMap = extractSchemaParams(spec.parameters);
+      const reqProps = spec.parameters && Array.isArray(spec.parameters.required)
+        ? spec.parameters.required.filter(s => typeof s === "string" && s.trim())
+        : [];
+      const item = toDraft({
+        id,
+        harness,
+        client_name: spec.name || "",
+        required_props: reqProps,
+        name: spec.name || "",
+        description: "",
+        params: {},
+      }, null, null, null);
+      item.params = buildParamEntriesFromSchema(paramMap);
+      item._refState = "custom";
+      item._customRef = spec;
+      added.push(item);
+    }
+    if (added.length) {
+      drafts.unshift(...added);
+      selectedUID = added[0]._uid;
+      if (filterHarness && filterHarness !== harness) filterHarness = "";
+      syncHarnessOptions();
+      renderSidebar();
+      updateHash(added[0]);
+      renderMain();
+      syncToolbar();
+    }
+    importDialog.close();
+  });
+
+  container.append(topBar, harnessDatalist, workspace, importDialog);
 
   const selectedDraft = () => drafts.find(d => d._uid === selectedUID) || null;
 
   function draftChangeKind(d) {
     if (d._savedCanon === null) return "added";
-    return canonDraftWrapper(d) !== d._savedCanon ? "modified" : "";
+    if (canonDraftWrapper(d) !== d._savedCanon || isDraftRefDirty(d)) return "modified";
+    return "";
   }
 
-  function countUnsavedChanges() {
+  function countWrapperChanges() {
     let changes = 0;
     let keptSaved = 0;
     for (const d of drafts) {
@@ -3684,12 +4010,27 @@ views.tools = (container, ...rawArgs) => {
     return changes + deleted;
   }
 
+  function countUnsavedChanges() {
+    const wrapperChanges = countWrapperChanges();
+    let refOnlyChanges = 0;
+    for (const d of drafts) {
+      if (d._savedCanon !== null && canonDraftWrapper(d) === d._savedCanon && isDraftRefDirty(d)) {
+        refOnlyChanges++;
+      }
+    }
+    const total = wrapperChanges + refOnlyChanges;
+    if (total > 0) return total;
+    const patch = collectRefPatch();
+    return Object.keys(patch.upsert).length + patch.del.length;
+  }
+
   function syncToolbar() {
     const busy = !loaded || saving;
     workspace.disabled = busy;
     searchInput.disabled = busy;
     harnessSelect.disabled = busy;
     addBtn.disabled = busy;
+    importBtn.disabled = busy;
     const dirty = loaded ? countUnsavedChanges() : 0;
     discardBtn.disabled = busy || dirty === 0;
     saveBtn.disabled = busy || dirty === 0;
@@ -3853,8 +4194,10 @@ views.tools = (container, ...rawArgs) => {
       onclick: () => {
         const def = defaultByID.get(d.id);
         if (!def) return;
-        const fresh = toDraft(def, d._savedCanon, d._origId);
+        const fresh = toDraft(def, d._savedCanon, d._origId, d._savedRef);
         fresh._uid = d._uid;
+        fresh._refState = d._refState;
+        fresh._customRef = d._customRef;
         const idx = drafts.findIndex(x => x._uid === d._uid);
         drafts[idx] = fresh;
         syncHarnessOptions();
@@ -3867,10 +4210,14 @@ views.tools = (container, ...rawArgs) => {
     const dupBtn = h("button", {
       type: "button",
       onclick: () => {
+        const refInfo = effectiveRef(d);
         const clone = {
           _uid: nextUID++,
           _savedCanon: null,
           _origId: null,
+          _savedRef: null,
+          _refState: refInfo.spec ? "custom" : "inherit",
+          _customRef: refInfo.spec ? JSON.parse(JSON.stringify(refInfo.spec)) : null,
           id: d.id,
           harness: d.harness,
           client_name: d.client_name,
@@ -3921,7 +4268,17 @@ views.tools = (container, ...rawArgs) => {
         h("div", { class: "row tools-meta-actions" }, resetRuleBtn, dupBtn, delBtn)));
 
     // ---- Side-by-side comparison & editor card ----
+    const refInfo = effectiveRef(d);
+    const refSpec = refInfo.spec;
+    const refParams = refSpec ? extractSchemaParams(refSpec.parameters) : new Map();
+
     const clientNameInput = h("input", { class: "mono", value: d.client_name });
+    const clientRefNameHint = h("span", { class: "sub mono" });
+    const syncRefNameHint = () => {
+      const show = Boolean(refSpec && refSpec.name && refSpec.name !== d.client_name);
+      clientRefNameHint.hidden = !show;
+      clientRefNameHint.textContent = show ? t("tools.ref.name_mismatch", { name: refSpec.name }) : "";
+    };
     const upstreamNameInput = h("input", { class: "mono", value: d.name });
     const nameBadge = h("span", { class: "badge" });
 
@@ -3942,6 +4299,7 @@ views.tools = (container, ...rawArgs) => {
     clientNameInput.addEventListener("input", () => {
       d.client_name = clientNameInput.value;
       syncNameBadge();
+      syncRefNameHint();
       onRuleEdited();
     });
     upstreamNameInput.addEventListener("input", () => {
@@ -3950,6 +4308,41 @@ views.tools = (container, ...rawArgs) => {
       onRuleEdited();
     });
     syncNameBadge();
+    syncRefNameHint();
+
+    // Original reference description panel (left column, aligned with upstream description)
+    const refSourceBadge = refInfo.source === "custom"
+      ? h("span", { class: "badge ok" }, t("tools.ref.custom"))
+      : refInfo.source === "builtin"
+        ? h("span", { class: "badge muted" }, t("tools.ref.builtin"))
+        : h("span", { class: "badge muted" }, t("tools.ref.none_badge"));
+    const editRefBtn = h("button", {
+      type: "button",
+      onclick: () => openImportDialog("ref", d),
+    }, t("tools.ref.edit"));
+    const clearRefBtn = refInfo.source === "custom"
+      ? h("button", {
+        type: "button",
+        class: "reset",
+        onclick: () => {
+          d._refState = "cleared";
+          d._customRef = null;
+          syncSidebarItem(d);
+          renderMain();
+          syncToolbar();
+        },
+      }, Object.hasOwn(builtinRefs, d.id) ? t("tools.ref.reset_builtin") : t("tools.ref.clear"))
+      : null;
+    const refDescPanel = h("div", { class: "tools-ref-box" },
+      h("div", { class: "tools-ref-head" },
+        h("span", {}, t("tools.ref.title")),
+        refSourceBadge,
+        h("span", { class: "grow" }),
+        editRefBtn,
+        clearRefBtn),
+      refSpec && refSpec.description
+        ? h("pre", { class: "tools-ref-text" }, refSpec.description)
+        : h("p", { class: "tools-ref-empty" }, t("tools.ref.empty")));
 
     const matchDescsArea = h("textarea", { rows: 3, spellcheck: "false" });
     matchDescsArea.value = d.match_descriptions.join("\n");
@@ -4063,7 +4456,48 @@ views.tools = (container, ...rawArgs) => {
 
     // Parameters mapping tree (Client key → Upstream key + description)
     const paramsTitle = h("h3");
+    const driftBar = h("div");
     const paramsWrap = h("div");
+
+    const formatParamRefText = info => {
+      const metaParts = [];
+      if (info.type) metaParts.push(info.type);
+      if (info.required) metaParts.push(t("tools.ref.required"));
+      const meta = metaParts.join(", ");
+      if (meta && info.description) return t("tools.ref.param_prefix", { meta, desc: info.description });
+      if (info.description) return t("tools.ref.param_desc_only", { desc: info.description });
+      if (meta) return t("tools.ref.param_meta_only", { meta });
+      return "";
+    };
+
+    const syncDriftBar = () => {
+      const missing = findMissingRefParams(d.params, refParams);
+      if (!missing.length) {
+        driftBar.replaceChildren();
+        return;
+      }
+      const addMissingBtn = h("button", {
+        type: "button",
+        onclick: () => {
+          for (const item of missing) {
+            item.targetEntries.push({
+              clientKey: item.key,
+              name: item.key,
+              description: "",
+              props: buildParamEntriesFromSchema(item.info.props),
+            });
+          }
+          renderParams();
+          onRuleEdited();
+        },
+      }, t("tools.ref.add_missing"));
+      driftBar.replaceChildren(h("div", { class: "tools-drift-bar" },
+        h("span", { class: "warn" }, t("tools.ref.drift", {
+          count: missing.length,
+          names: missing.map(m => m.path).join(", "),
+        })),
+        addMissingBtn));
+    };
 
     const checkLevelDuplicates = (entries, errBox) => {
       const seenClient = new Set();
@@ -4085,13 +4519,14 @@ views.tools = (container, ...rawArgs) => {
       errBox.hidden = errs.length === 0;
     };
 
-    const renderParamLevel = (entries, depth) => {
+    const renderParamLevel = (entries, depth, levelRefMap) => {
       const frag = document.createDocumentFragment();
       const levelErr = h("div", { class: "tools-param-error", hidden: true });
       frag.append(levelErr);
       const syncLevel = () => {
         checkLevelDuplicates(entries, levelErr);
         paramsTitle.textContent = t("tools.params", { count: countParamEntries(d.params) });
+        syncDriftBar();
         onRuleEdited();
       };
       entries.forEach((entry, idx) => {
@@ -4099,9 +4534,17 @@ views.tools = (container, ...rawArgs) => {
         const ukInput = h("input", { class: "mono", value: entry.name, placeholder: t("tools.params.upstream_key") });
         const descInput = h("textarea", { rows: 1, class: "tools-param-desc", placeholder: t("tools.params.description") });
         descInput.value = entry.description;
-        ckInput.addEventListener("input", () => { entry.clientKey = ckInput.value; syncLevel(); });
+        const refLine = h("div", { class: "tools-param-ref", hidden: true });
+        const syncParamRef = () => {
+          const info = levelRefMap ? levelRefMap.get(entry.clientKey) : null;
+          const text = info ? formatParamRefText(info) : "";
+          refLine.hidden = !text;
+          refLine.textContent = text;
+        };
+        ckInput.addEventListener("input", () => { entry.clientKey = ckInput.value; syncParamRef(); syncLevel(); });
         ukInput.addEventListener("input", () => { entry.name = ukInput.value; syncLevel(); });
         descInput.addEventListener("input", () => { entry.description = descInput.value; onRuleEdited(); });
+        syncParamRef();
         const addNestedBtn = h("button", {
           type: "button",
           onclick: () => {
@@ -4124,9 +4567,11 @@ views.tools = (container, ...rawArgs) => {
           h("span", { class: "tools-param-arrow" }, "→"),
           ukInput,
           descInput,
-          h("div", { class: "tools-param-actions" }, addNestedBtn, rmBtn)));
+          h("div", { class: "tools-param-actions" }, addNestedBtn, rmBtn)),
+          refLine);
         if (entry.props.length > 0) {
-          frag.append(h("div", { class: "tools-param-children" }, renderParamLevel(entry.props, depth + 1)));
+          const childRefMap = levelRefMap && levelRefMap.get(entry.clientKey) ? levelRefMap.get(entry.clientKey).props : null;
+          frag.append(h("div", { class: "tools-param-children" }, renderParamLevel(entry.props, depth + 1, childRefMap)));
         }
       });
       checkLevelDuplicates(entries, levelErr);
@@ -4135,6 +4580,7 @@ views.tools = (container, ...rawArgs) => {
 
     const renderParams = () => {
       paramsTitle.textContent = t("tools.params", { count: countParamEntries(d.params) });
+      syncDriftBar();
       if (d.params.length === 0) {
         paramsWrap.replaceChildren(h("p", { class: "muted tools-params-empty" }, t("tools.params.none")));
         return;
@@ -4146,7 +4592,7 @@ views.tools = (container, ...rawArgs) => {
           h("span", {}, t("tools.params.upstream_key")),
           h("span", {}, t("tools.params.description")),
           h("span", {})),
-        renderParamLevel(d.params, 0));
+        renderParamLevel(d.params, 0, refParams));
     };
 
     const addParamBtn = h("button", {
@@ -4166,13 +4612,15 @@ views.tools = (container, ...rawArgs) => {
         h("div", { class: "tools-col-head tools-col-upstream" }, t("tools.col.upstream")),
 
         h("div", { class: "tools-pane" },
-          h("label", {}, t("tools.client_name"), clientNameInput)),
+          h("label", {}, t("tools.client_name"), clientNameInput),
+          clientRefNameHint),
         h("div", { class: "tools-arrow-cell" }, "→"),
         h("div", { class: "tools-pane" },
           h("label", {}, t("tools.upstream_name"),
             h("div", { class: "tools-name-row" }, upstreamNameInput, nameBadge))),
 
         h("div", { class: "tools-pane" },
+          refDescPanel,
           h("label", {}, t("tools.match_descriptions"), matchDescsArea),
           h("div", { class: "tools-two-col" },
             h("label", {}, t("tools.required_props"), reqPropsInput),
@@ -4184,14 +4632,15 @@ views.tools = (container, ...rawArgs) => {
           placeholderBar)),
 
       h("div", { class: "tools-section-head" }, paramsTitle, addParamBtn),
+      driftBar,
       paramsWrap);
 
     // ---- Live rewrite preview card ----
     const previewInput = h("textarea", { rows: 14, spellcheck: "false" });
     let sampleDirty = false;
-    previewInput.value = prettyJSON(sampleToolForDraft(d));
+    previewInput.value = prettyJSON(sampleToolForDraft(d, refSpec));
     syncPreviewSample = () => {
-      if (!sampleDirty) previewInput.value = prettyJSON(sampleToolForDraft(d));
+      if (!sampleDirty) previewInput.value = prettyJSON(sampleToolForDraft(d, effectiveRef(d).spec));
     };
     const previewStatus = h("span", { class: "sub" });
     const previewOut = h("pre", { class: "blk-text tools-preview-out" });
@@ -4271,7 +4720,7 @@ views.tools = (container, ...rawArgs) => {
       type: "button",
       onclick: () => {
         sampleDirty = false;
-        previewInput.value = prettyJSON(sampleToolForDraft(d));
+        previewInput.value = prettyJSON(sampleToolForDraft(d, effectiveRef(d).spec));
         runPreview();
       },
     }, t("tools.preview.reset_sample"));
@@ -4298,13 +4747,19 @@ views.tools = (container, ...rawArgs) => {
     mainPane.replaceChildren(metaCard, compareCard, previewDetails);
   }
 
-  function loadIntoDrafts(settingsData, keepID) {
+  function loadIntoDrafts(settingsData, userRefsData, keepID) {
     loaded = true;
     hasConflict = false;
     currentSettings = settingsData;
     savedWrappers = settingsData.tool_wrappers || [];
+    savedUserRefs = userRefsData || {};
     defaultByID = new Map(((settingsData.defaults && settingsData.defaults.tool_wrappers) || []).map(w => [w.id, w]));
-    drafts = savedWrappers.map(w => toDraft(w, savedDraftCanon(w), w.id));
+    drafts = savedWrappers.map(w => toDraft(
+      w,
+      savedDraftCanon(w),
+      w.id,
+      Object.hasOwn(savedUserRefs, w.id) ? savedUserRefs[w.id] : null,
+    ));
     const targetID = keepID !== undefined ? keepID : initialID;
     initialID = "";
     const matched = targetID ? drafts.find(d => d.id === targetID) : null;
@@ -4324,6 +4779,7 @@ views.tools = (container, ...rawArgs) => {
     filterHarness = harnessSelect.value;
     renderSidebar();
   });
+  importBtn.addEventListener("click", () => openImportDialog("new", null));
   addBtn.addEventListener("click", () => {
     if (!loaded || saving) return;
     const used = new Set(drafts.map(x => x.id.trim()));
@@ -4337,7 +4793,7 @@ views.tools = (container, ...rawArgs) => {
       name: "",
       description: "",
       params: {},
-    }, null, null);
+    }, null, null, null);
     drafts.unshift(item);
     selectedUID = item._uid;
     syncHarnessOptions();
@@ -4351,16 +4807,19 @@ views.tools = (container, ...rawArgs) => {
     const cur = selectedDraft();
     const keep = cur ? (cur._origId ?? cur.id) : "";
     if (!hasConflict) {
-      loadIntoDrafts(currentSettings, keep);
+      loadIntoDrafts(currentSettings, savedUserRefs, keep);
       return;
     }
     guarded(async () => {
       saving = true;
       syncToolbar();
       try {
-        const latest = await api("GET", "settings", undefined, { signal: loadCtl.signal });
+        const [latest, latestRefs] = await Promise.all([
+          api("GET", "settings", undefined, { signal: loadCtl.signal }),
+          api("GET", "tools/references", undefined, { signal: loadCtl.signal }),
+        ]);
         if (disposed) return;
-        loadIntoDrafts(latest, keep);
+        loadIntoDrafts(latest, latestRefs, keep);
       } finally {
         if (!disposed) {
           saving = false;
@@ -4372,18 +4831,39 @@ views.tools = (container, ...rawArgs) => {
   saveBtn.addEventListener("click", () => {
     if (!loaded || saving) return;
     guarded(async () => {
-      const nextWrappers = drafts.map(d => fromDraftWrapper(d, true));
+      const wrappersChanged = countWrapperChanges() > 0;
+      const nextWrappers = wrappersChanged ? drafts.map(d => fromDraftWrapper(d, true)) : null;
+      const refPatch = collectRefPatch();
+      const refsChanged = Object.keys(refPatch.upsert).length > 0 || refPatch.del.length > 0;
+      if (!wrappersChanged && !refsChanged) return;
       saving = true;
       syncToolbar();
       try {
-        const saved = await api("PUT", "tools/wrappers", {
-          expected: savedWrappers,
-          tool_wrappers: nextWrappers,
-        });
+        let nextSettings = currentSettings;
+        if (wrappersChanged) {
+          nextSettings = await api("PUT", "tools/wrappers", {
+            expected: savedWrappers,
+            tool_wrappers: nextWrappers,
+          });
+          if (!disposed) {
+            currentSettings = nextSettings;
+            savedWrappers = nextSettings.tool_wrappers || [];
+            for (const d of drafts) {
+              d._savedCanon = canonDraftWrapper(d);
+            }
+          }
+        }
+        let nextRefs = savedUserRefs;
+        if (refsChanged) {
+          nextRefs = await api("PUT", "tools/references", {
+            upsert: refPatch.upsert,
+            delete: refPatch.del,
+          });
+        }
         if (disposed) return;
         const cur = selectedDraft();
         toast(t("common.saved"));
-        loadIntoDrafts(saved, cur ? cur.id : "");
+        loadIntoDrafts(nextSettings, nextRefs, cur ? cur.id : "");
       } catch (err) {
         if (disposed) return;
         if (err && err.status === 409) hasConflict = true;
@@ -4407,9 +4887,14 @@ views.tools = (container, ...rawArgs) => {
   beforeLeave = () => !loaded || countUnsavedChanges() === 0 || window.confirm(t("tools.leave_confirm"));
 
   guarded(async () => {
-    const s = await api("GET", "settings", undefined, { signal: loadCtl.signal });
+    const [s, builtins, userRefs] = await Promise.all([
+      api("GET", "settings", undefined, { signal: loadCtl.signal }),
+      loadBuiltinToolRefs(),
+      api("GET", "tools/references", undefined, { signal: loadCtl.signal }),
+    ]);
     if (disposed || loadCtl.signal.aborted) return;
-    loadIntoDrafts(s, initialID);
+    builtinRefs = builtins || {};
+    loadIntoDrafts(s, userRefs || {}, initialID);
   });
 
   return () => {

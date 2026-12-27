@@ -29,6 +29,7 @@ import (
 	"agyrelay/internal/bridge"
 	"agyrelay/internal/cloudcode"
 	"agyrelay/internal/control"
+	"agyrelay/internal/conv"
 	"agyrelay/internal/egress"
 	"agyrelay/internal/gateway"
 	"agyrelay/internal/guard"
@@ -36,6 +37,7 @@ import (
 	"agyrelay/internal/pool"
 	"agyrelay/internal/promptflags"
 	"agyrelay/internal/store"
+	"agyrelay/internal/toolwrap"
 	"agyrelay/internal/usage"
 )
 
@@ -2541,5 +2543,79 @@ func TestPutToolWrappersAtomicAndConflict(t *testing.T) {
 	// Missing/null tool_wrappers rejected with 400.
 	if rr := c.do("PUT", "/admin/api/tools/wrappers", map[string]any{"tool_wrappers": nil}, nil); rr.status != http.StatusBadRequest {
 		t.Fatalf("null tool_wrappers = %d %s, want 400", rr.status, rr.raw)
+	}
+}
+
+func TestToolReferencesAPIAndBuiltinStatic(t *testing.T) {
+	e := newEnv(t)
+	if err := SetPassword(context.Background(), e.st, testPassword); err != nil {
+		t.Fatal(err)
+	}
+	c := e.client("203.0.113.1")
+	c.login(testPassword)
+
+	// 1. User references start empty and do not bloat /admin/api/settings.
+	r0 := c.do("GET", "/admin/api/tools/references", nil, nil)
+	if r0.status != http.StatusOK || len(r0.body) != 0 {
+		t.Fatalf("initial GET tools/references = %d %s, want 200 {}", r0.status, r0.raw)
+	}
+
+	// 2. Upsert accepts both raw ToolSpec and OpenAI Chat Completions wire format.
+	up := c.do("PUT", "/admin/api/tools/references", map[string]any{
+		"upsert": map[string]any{
+			"custom/echo": map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        "echo",
+					"description": "Echo text back.",
+					"parameters":  map[string]any{"type": "object", "properties": map[string]any{"text": map[string]any{"type": "string"}}},
+				},
+			},
+			"pi/read": map[string]any{
+				"name":        "read",
+				"description": "Custom override reference.",
+			},
+		},
+	}, nil)
+	if up.status != http.StatusOK || len(up.body) != 2 {
+		t.Fatalf("PUT tools/references = %d %s, want 200 with 2 entries", up.status, up.raw)
+	}
+
+	// 3. Delete removes only the listed key and preserves others.
+	del := c.do("PUT", "/admin/api/tools/references", map[string]any{
+		"delete": []string{"pi/read"},
+	}, nil)
+	if del.status != http.StatusOK || len(del.body) != 1 || del.body["custom/echo"] == nil {
+		t.Fatalf("PUT delete tools/references = %d %s, want only custom/echo", del.status, del.raw)
+	}
+
+	// 4. Rejects null entry and non-object parameters.
+	if bad := c.do("PUT", "/admin/api/tools/references", map[string]any{"upsert": map[string]any{"x": nil}}, nil); bad.status != http.StatusBadRequest {
+		t.Fatalf("null ref = %d %s, want 400", bad.status, bad.raw)
+	}
+	if bad := c.do("PUT", "/admin/api/tools/references", map[string]any{
+		"upsert": map[string]any{"x": map[string]any{"name": "x", "parameters": []int{1, 2}}},
+	}, nil); bad.status != http.StatusBadRequest {
+		t.Fatalf("array parameters = %d %s, want 400", bad.status, bad.raw)
+	}
+
+	// 5. Embedded static tool_refs.json covers every built-in DefaultWrapper ID.
+	resp, err := http.Get(e.url + "/admin/tool_refs.json")
+	if err != nil {
+		t.Fatalf("GET /admin/tool_refs.json: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /admin/tool_refs.json = %d, want 200", resp.StatusCode)
+	}
+	var builtins map[string]conv.ToolSpec
+	if err := json.NewDecoder(resp.Body).Decode(&builtins); err != nil {
+		t.Fatalf("decode tool_refs.json: %v", err)
+	}
+	for _, w := range toolwrap.DefaultWrappers {
+		spec, ok := builtins[w.ID]
+		if !ok || spec.Name == "" || spec.Description == "" {
+			t.Errorf("tool_refs.json missing or incomplete entry for %q", w.ID)
+		}
 	}
 }

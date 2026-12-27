@@ -38,11 +38,15 @@ import (
 	"agyrelay/internal/usage"
 )
 
-const settingsKey = "settings"
+const (
+	settingsKey       = "settings"
+	toolReferencesKey = "tool_references"
+)
 
 const (
-	maxCaptureResponseMiB = 256
-	saveUpstreamTimeout   = 30 * time.Second
+	maxCaptureResponseMiB  = 256
+	maxToolReferencesBytes = 2 << 20
+	saveUpstreamTimeout    = 30 * time.Second
 )
 
 // Settings are the admin-editable knobs.
@@ -428,6 +432,9 @@ type Control struct {
 
 	mu         sync.Mutex
 	settingsMu sync.Mutex
+	refsMu     sync.Mutex
+	refsLoaded bool
+	toolRefs   map[string]conv.ToolSpec
 	settings   Settings
 	keys       map[string]conv.Caller // active keys, by key hash
 	allKeys    map[string]store.Key   // active + revoked keys, by key hash
@@ -649,6 +656,93 @@ func wrappersEqual(a, b []toolwrap.Wrapper) bool {
 	ab, errA := json.Marshal(a)
 	bb, errB := json.Marshal(b)
 	return errA == nil && errB == nil && bytes.Equal(ab, bb)
+}
+
+// ToolReferences returns the admin-supplied original tool definitions keyed by
+// wrapper rule ID. Loaded lazily from SQLite and cached in memory so runtime
+// settings and request paths pay zero overhead.
+func (c *Control) ToolReferences(ctx context.Context) (map[string]conv.ToolSpec, error) {
+	c.refsMu.Lock()
+	defer c.refsMu.Unlock()
+	if err := c.loadToolReferencesLocked(ctx); err != nil {
+		return nil, err
+	}
+	return cloneToolRefs(c.toolRefs), nil
+}
+
+// PatchToolReferences atomically upserts and deletes admin-supplied original
+// tool reference definitions under the separate tool_references key.
+func (c *Control) PatchToolReferences(ctx context.Context, upsert map[string]conv.ToolSpec, remove []string) (map[string]conv.ToolSpec, error) {
+	c.refsMu.Lock()
+	defer c.refsMu.Unlock()
+	if err := c.loadToolReferencesLocked(ctx); err != nil {
+		return nil, err
+	}
+	next := cloneToolRefs(c.toolRefs)
+	for _, id := range remove {
+		delete(next, id)
+	}
+	for id, spec := range upsert {
+		if strings.TrimSpace(id) == "" {
+			return nil, &InputError{"tool reference id cannot be empty"}
+		}
+		if strings.TrimSpace(spec.Name) == "" && strings.TrimSpace(spec.Description) == "" {
+			return nil, &InputError{fmt.Sprintf("tool reference %q must have a name or description", id)}
+		}
+		trimmedParams := bytes.TrimSpace(spec.Parameters)
+		if len(trimmedParams) == 0 || bytes.Equal(trimmedParams, []byte("null")) {
+			spec.Parameters = nil
+		} else {
+			var obj map[string]json.RawMessage
+			if err := json.Unmarshal(trimmedParams, &obj); err != nil {
+				return nil, &InputError{fmt.Sprintf("tool reference %q parameters must be a JSON object: %v", id, err)}
+			}
+			var compact bytes.Buffer
+			if err := json.Compact(&compact, trimmedParams); err != nil {
+				return nil, &InputError{fmt.Sprintf("tool reference %q parameters invalid JSON: %v", id, err)}
+			}
+			spec.Parameters = compact.Bytes()
+		}
+		next[id] = spec
+	}
+	enc, err := json.Marshal(next)
+	if err != nil {
+		return nil, err
+	}
+	if len(enc) > maxToolReferencesBytes {
+		return nil, &InputError{"tool references exceed maximum size (2 MiB)"}
+	}
+	if err := c.cfg.Store.SetSetting(ctx, toolReferencesKey, next); err != nil {
+		return nil, err
+	}
+	c.toolRefs = next
+	return cloneToolRefs(next), nil
+}
+
+func (c *Control) loadToolReferencesLocked(ctx context.Context) error {
+	if c.refsLoaded {
+		return nil
+	}
+	var refs map[string]conv.ToolSpec
+	found, err := c.cfg.Store.Setting(ctx, toolReferencesKey, &refs)
+	if err != nil {
+		return err
+	}
+	if !found || refs == nil {
+		refs = map[string]conv.ToolSpec{}
+	}
+	c.toolRefs = refs
+	c.refsLoaded = true
+	return nil
+}
+
+func cloneToolRefs(src map[string]conv.ToolSpec) map[string]conv.ToolSpec {
+	out := make(map[string]conv.ToolSpec, len(src))
+	for k, v := range src {
+		v.Parameters = bytes.Clone(v.Parameters)
+		out[k] = v
+	}
+	return out
 }
 
 // PreviewTools validates candidate wrapper/signature tables and evaluates them
