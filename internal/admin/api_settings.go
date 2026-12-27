@@ -1,7 +1,11 @@
 package admin
 
 import (
+	"bytes"
 	"cmp"
+	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"slices"
 	"strconv"
@@ -26,18 +30,42 @@ func (h *Handler) getSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) putSettings(w http.ResponseWriter, r *http.Request) {
+	raw, ok := readBodyLimit(w, r, maxSettingsBodyBytes)
+	if !ok {
+		return
+	}
+	var nullCheck struct {
+		ToolWrappers   json.RawMessage `json:"tool_wrappers"`
+		ToolSignatures json.RawMessage `json:"tool_signatures"`
+	}
+	if err := json.Unmarshal(raw, &nullCheck); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return
+	}
+	if isExplicitNull(nullCheck.ToolWrappers) {
+		writeError(w, http.StatusBadRequest, "tool_wrappers cannot be null")
+		return
+	}
+	if isExplicitNull(nullCheck.ToolSignatures) {
+		writeError(w, http.StatusBadRequest, "tool_signatures cannot be null")
+		return
+	}
+
 	cur := h.control.Settings()
+	// Pre-populate only scalar defaults for omitted fields; slice fields MUST
+	// stay nil so json.Decode never mutates live slices or inherits old rows.
 	s := control.Settings{
 		WrapHarnessTools:        cur.WrapHarnessTools,
 		RefuseHarnessTools:      cur.RefuseHarnessTools,
-		ToolWrappers:            cur.ToolWrappers,
-		ToolSignatures:          cur.ToolSignatures,
 		ResetRouting:            cur.ResetRouting,
 		ResetRoutingStartHours:  cur.ResetRoutingStartHours,
 		ResetRoutingMaxWeight:   cur.ResetRoutingMaxWeight,
 		ResetRoutingStopPercent: cur.ResetRoutingStopPercent,
 	}
-	if !decodeJSON(w, r, &s) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&s); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
 		return
 	}
 	if err := h.control.UpdateSettings(r.Context(), s); err != nil {
@@ -49,30 +77,125 @@ func (h *Handler) putSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 type toolPreviewRequest struct {
-	WrapHarnessTools   bool                 `json:"wrap_harness_tools"`
-	RefuseHarnessTools bool                 `json:"refuse_harness_tools"`
-	ToolWrappers       []toolwrap.Wrapper   `json:"tool_wrappers"`
-	ToolSignatures     []toolwrap.Signature `json:"tool_signatures"`
-	Tools              []conv.ToolSpec      `json:"tools"`
+	WrapHarnessTools   *bool             `json:"wrap_harness_tools"`
+	RefuseHarnessTools *bool             `json:"refuse_harness_tools"`
+	ToolWrappers       json.RawMessage   `json:"tool_wrappers"`
+	ToolSignatures     json.RawMessage   `json:"tool_signatures"`
+	Tools              []json.RawMessage `json:"tools"`
+}
+
+type toolPreviewResponse struct {
+	Input []conv.ToolSpec `json:"input"`
+	toolwrap.PreviewResult
 }
 
 func (h *Handler) previewTools(w http.ResponseWriter, r *http.Request) {
-	cur := h.control.Settings()
-	req := toolPreviewRequest{
-		WrapHarnessTools:   cur.WrapHarnessTools,
-		RefuseHarnessTools: cur.RefuseHarnessTools,
-		ToolWrappers:       cur.ToolWrappers,
-		ToolSignatures:     cur.ToolSignatures,
-	}
-	if !decodeJSON(w, r, &req) {
+	var req toolPreviewRequest
+	if !decodeJSONLimit(w, r, &req, maxSettingsBodyBytes) {
 		return
 	}
-	res, err := h.control.PreviewTools(req.ToolWrappers, req.WrapHarnessTools, req.ToolSignatures, req.RefuseHarnessTools, req.Tools)
+	cur := h.control.Settings()
+	wrap := cur.WrapHarnessTools
+	if req.WrapHarnessTools != nil {
+		wrap = *req.WrapHarnessTools
+	}
+	refuse := cur.RefuseHarnessTools
+	if req.RefuseHarnessTools != nil {
+		refuse = *req.RefuseHarnessTools
+	}
+
+	wrappers := cur.ToolWrappers
+	if len(bytes.TrimSpace(req.ToolWrappers)) > 0 {
+		if isExplicitNull(req.ToolWrappers) {
+			writeError(w, http.StatusBadRequest, "tool_wrappers cannot be null")
+			return
+		}
+		wrappers = []toolwrap.Wrapper{}
+		if err := json.Unmarshal(req.ToolWrappers, &wrappers); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid tool_wrappers: "+err.Error())
+			return
+		}
+	}
+
+	signatures := cur.ToolSignatures
+	if len(bytes.TrimSpace(req.ToolSignatures)) > 0 {
+		if isExplicitNull(req.ToolSignatures) {
+			writeError(w, http.StatusBadRequest, "tool_signatures cannot be null")
+			return
+		}
+		signatures = []toolwrap.Signature{}
+		if err := json.Unmarshal(req.ToolSignatures, &signatures); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid tool_signatures: "+err.Error())
+			return
+		}
+	}
+
+	tools, err := decodePreviewTools(req.Tools)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res, err := h.control.PreviewTools(wrappers, wrap, signatures, refuse, tools)
 	if err != nil {
 		h.fail(w, "preview tools", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, res)
+	writeJSON(w, http.StatusOK, toolPreviewResponse{Input: tools, PreviewResult: res})
+}
+
+// decodePreviewTools accepts flattened conv.ToolSpec objects as well as
+// OpenAI Chat Completions ({type:"function", function:{...}}) and Responses
+// ({type:"function", name, description, parameters}) tool definitions.
+func decodePreviewTools(raws []json.RawMessage) ([]conv.ToolSpec, error) {
+	out := make([]conv.ToolSpec, 0, len(raws))
+	for i, raw := range raws {
+		var envelope struct {
+			Type        string          `json:"type"`
+			Name        string          `json:"name"`
+			Description string          `json:"description"`
+			Parameters  json.RawMessage `json:"parameters"`
+			Function    *struct {
+				Name        string          `json:"name"`
+				Description string          `json:"description"`
+				Parameters  json.RawMessage `json:"parameters"`
+			} `json:"function"`
+		}
+		if err := json.Unmarshal(raw, &envelope); err != nil {
+			return nil, errors.New("invalid tools[" + strconv.Itoa(i) + "]: " + err.Error())
+		}
+		if envelope.Function != nil {
+			out = append(out, conv.ToolSpec{
+				Name:        envelope.Function.Name,
+				Description: envelope.Function.Description,
+				Parameters:  envelope.Function.Parameters,
+			})
+			continue
+		}
+		out = append(out, conv.ToolSpec{
+			Name:        envelope.Name,
+			Description: envelope.Description,
+			Parameters:  envelope.Parameters,
+		})
+	}
+	return out, nil
+}
+
+func readBodyLimit(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return nil, false
+		}
+		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		return nil, false
+	}
+	return raw, true
+}
+
+func isExplicitNull(raw json.RawMessage) bool {
+	return len(raw) > 0 && bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
 }
 
 type modelView struct {

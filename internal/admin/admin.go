@@ -33,7 +33,10 @@ import (
 //go:embed static
 var staticFiles embed.FS
 
-const maxBodyBytes = 64 << 10
+const (
+	maxBodyBytes         = 64 << 10
+	maxSettingsBodyBytes = 2 << 20
+)
 
 type Config struct {
 	Store   *store.Store
@@ -320,9 +323,18 @@ func (g *gzipResponseWriter) finish() {
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	return decodeJSONLimit(w, r, v, maxBodyBytes)
+}
+
+func decodeJSONLimit(w http.ResponseWriter, r *http.Request, v any, limit int64) bool {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(v); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return false
+		}
 		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
 		return false
 	}

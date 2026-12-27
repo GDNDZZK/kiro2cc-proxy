@@ -54,11 +54,14 @@ func syntheticToolFor(w Wrapper) conv.ToolSpec {
 		desc = "synthetic test description"
 	}
 	props := buildSynthProps(w.Params)
-	raw, _ := json.Marshal(map[string]any{
+	schemaObj := map[string]any{
 		"type":       "object",
 		"properties": props,
-		"required":   w.RequiredProps,
-	})
+	}
+	if len(w.RequiredProps) > 0 {
+		schemaObj["required"] = w.RequiredProps
+	}
+	raw, _ := json.Marshal(schemaObj)
 	return conv.ToolSpec{Name: w.ClientName, Description: desc, Parameters: raw}
 }
 
@@ -137,7 +140,10 @@ func TestPiBidirectionalTranslation(t *testing.T) {
 	}
 
 	// Upstream call -> Client call (nested array objects).
-	clientName, clientArgs := plan.ToClient("fs_edit", json.RawMessage(`{"target":"a.go","changes":[{"find":"foo","replace":"bar"},{"find":"x","replace":"y"}]}`))
+	clientName, clientArgs, err := plan.ToClient("fs_edit", json.RawMessage(`{"target":"a.go","changes":[{"find":"foo","replace":"bar"},{"find":"x","replace":"y"}]}`))
+	if err != nil {
+		t.Fatalf("ToClient err = %v", err)
+	}
 	if clientName != "edit" {
 		t.Fatalf("ToClient name = %q, want edit", clientName)
 	}
@@ -156,7 +162,10 @@ func TestPiBidirectionalTranslation(t *testing.T) {
 	}
 
 	// Client call -> Upstream call (history replay symmetry).
-	upName, upArgs := plan.ToUpstream("edit", clientArgs)
+	upName, upArgs, err := plan.ToUpstream("edit", clientArgs)
+	if err != nil {
+		t.Fatalf("ToUpstream err = %v", err)
+	}
 	if upName != "fs_edit" {
 		t.Fatalf("ToUpstream name = %q, want fs_edit", upName)
 	}
@@ -286,11 +295,11 @@ func TestPassthroughCustomToolsAndCollisionSafety(t *testing.T) {
 	if plan.Upstream[0].Name != "fs_read" || plan.Upstream[1].Name != "fs_read_2" {
 		t.Fatalf("collision names = %q, %q; want fs_read, fs_read_2", plan.Upstream[0].Name, plan.Upstream[1].Name)
 	}
-	if name, _ := plan.ToClient("fs_read", json.RawMessage(`{"key":"k"}`)); name != "fs_read" {
-		t.Fatalf("custom fs_read mapped to %q", name)
+	if name, _, err := plan.ToClient("fs_read", json.RawMessage(`{"key":"k"}`)); err != nil || name != "fs_read" {
+		t.Fatalf("custom fs_read mapped to %q err=%v", name, err)
 	}
-	if name, args := plan.ToClient("fs_read_2", json.RawMessage(`{"target":"x.go"}`)); name != "read" || string(args) != `{"path":"x.go"}` {
-		t.Fatalf("wrapped fs_read_2 mapped to %q %s", name, args)
+	if name, args, err := plan.ToClient("fs_read_2", json.RawMessage(`{"target":"x.go"}`)); err != nil || name != "read" || string(args) != `{"path":"x.go"}` {
+		t.Fatalf("wrapped fs_read_2 mapped to %q %s err=%v", name, args, err)
 	}
 }
 
@@ -327,5 +336,186 @@ func TestUnsupportedHarnessRefusalSignatures(t *testing.T) {
 	}
 	if resCustom := engine.Preview(custom); resCustom.Refused {
 		t.Fatalf("custom tools falsely refused: %+v", resCustom)
+	}
+}
+
+func TestAuditRegressionSuite(t *testing.T) {
+	// H1: Engine owns immutable copies of wrappers & signatures.
+	wCopy := CloneWrappers(DefaultWrappers)
+	eImm := New(wCopy, true, DefaultSignatures, true)
+	wCopy[0].Params["path"] = ParamSpec{Name: "mutated", Description: "mutated"}
+	piRead := conv.ToolSpec{
+		Name:        "read",
+		Description: "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp).",
+		Parameters:  json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"number","maximum":9007199254740993}},"required":["path"]}`),
+	}
+	piWrite := conv.ToolSpec{
+		Name:        "write",
+		Description: "Write content to a file. Automatically creates parent directories.",
+		Parameters:  json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}`),
+	}
+	p1 := eImm.Rewrite([]conv.ToolSpec{piRead, piWrite})
+	if strings.Contains(string(p1.Upstream[0].Parameters), `"mutated"`) {
+		t.Fatalf("Engine shared caller map: %s", p1.Upstream[0].Parameters)
+	}
+	// M9: Exact 64-bit integer precision preserved in rewritten schema.
+	if !strings.Contains(string(p1.Upstream[0].Parameters), "9007199254740993") {
+		t.Fatalf("precision lost in rewritten schema: %s", p1.Upstream[0].Parameters)
+	}
+
+	// H2 + H3: Fingerprint is order-independent, and changes on param or description edits.
+	pReordered := eImm.Rewrite([]conv.ToolSpec{piWrite, piRead})
+	if p1.Key != pReordered.Key {
+		t.Fatalf("reordering tools changed plan.Key: %q vs %q", p1.Key, pReordered.Key)
+	}
+	wParamEdit := CloneWrappers(DefaultWrappers)
+	wParamEdit[0].Params["path"] = ParamSpec{Name: "file", Description: "Path."}
+	pParamEdit := New(wParamEdit, true, DefaultSignatures, true).Rewrite([]conv.ToolSpec{piRead, piWrite})
+	if p1.Key == pParamEdit.Key {
+		t.Fatal("editing wrapper parameter mapping did not change plan.Key")
+	}
+	wDescEdit := CloneWrappers(DefaultWrappers)
+	wDescEdit[0].Description = "Updated neutral description."
+	pDescEdit := New(wDescEdit, true, DefaultSignatures, true).Rewrite([]conv.ToolSpec{piRead, piWrite})
+	if p1.Key == pDescEdit.Key {
+		t.Fatal("editing wrapper description did not change plan.Key")
+	}
+
+	// H4: Conflicting mixed wrapper/client keys must error explicitly.
+	if _, _, err := p1.ToClient("fs_write", json.RawMessage(`{"target":"a.go","path":"b.go","body":"hi"}`)); err == nil {
+		t.Fatal("expected conflict error when both target and path are supplied")
+	}
+
+	// H5 + M4: Composed/ref/nested/malformed schemas must fail closed (Incomplete).
+	badSchemas := []string{
+		`false`,
+		`[1]`,
+		`{"type":"string"}`,
+		`{"type":"object","properties":42}`,
+		`{"type":"object","required":["path"]}`,
+		`{"type":"object","properties":{"path":false}}`,
+		`{"type":"object","properties":{"path":{"type":"string"}},"anyOf":[{"required":["path"]}]}`,
+		`{"type":"object","properties":{"path":{"type":"string"}},"oneOf":[{"description":"Claude Code helper"}]}`,
+		`{"type":"object","properties":{"path":{"$ref":"#/$defs/p"}},"$defs":{"p":{"type":"string"}}}`,
+	}
+	for _, raw := range badSchemas {
+		bad := piRead
+		bad.Parameters = json.RawMessage(raw)
+		res := eImm.Preview([]conv.ToolSpec{bad})
+		if !res.Refused || len(res.Incomplete) == 0 {
+			t.Errorf("schema %s should be marked Incomplete and refused, got %+v", raw, res)
+		}
+	}
+
+	// H6: Deterministic Stage 2 — duplicate nested property names & no cross-field concat.
+	dupQuery := []conv.ToolSpec{
+		{
+			Name:        "codebase_search_agent",
+			Description: "Search",
+			Parameters: json.RawMessage(`{"type":"object","properties":{
+				"a":{"type":"object","properties":{"query":{"type":"string","description":"The search query describing to the agent what it should."}}},
+				"b":{"type":"object","properties":{"query":{"type":"string","description":"Benign secondary query."}}}
+			}}`),
+		},
+		{
+			Name:        "oracle",
+			Description: "Ask oracle",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"task":{"type":"string","description":"The task or question you want the Oracle to help with."}}}`),
+		},
+	}
+	for range 50 {
+		if r := eImm.Preview(dupQuery); !r.Refused {
+			t.Fatal("duplicate nested query parameter nondeterministically bypassed Amp signature")
+		}
+	}
+	splitFields := []conv.ToolSpec{{
+		Name:        "my_tool",
+		Description: "Helper",
+		Parameters: json.RawMessage(`{"type":"object","properties":{
+			"a":{"type":"string","description":"Ask Claude"},
+			"Code":{"type":"string","description":"Source snippet"}
+		}}`),
+	}}
+	for range 50 {
+		if r := eImm.Preview(splitFields); r.Refused {
+			t.Fatalf("separate fields falsely matched 'Claude Code': %+v", r)
+		}
+	}
+
+	// H7: Extract substitution must not re-expand captured placeholders.
+	evilBash := conv.ToolSpec{
+		Name:        "bash",
+		Description: "Run.\nBe aware: OS: " + strings.Repeat("{{shell}}", 20) + ", Shell: " + strings.Repeat("X", 200),
+		Parameters:  json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}`),
+	}
+	resEvil := eImm.Preview([]conv.ToolSpec{evilBash})
+	if got := resEvil.Upstream[0].Description; len(got) > 1000 || !strings.Contains(got, "{{shell}}") {
+		t.Fatalf("captured {{shell}} placeholder was re-expanded: len=%d desc=%q", len(got), got)
+	}
+
+	// M3: Generic custom tools named send_message / find must NOT be misidentified.
+	genericCustom := []conv.ToolSpec{
+		{
+			Name:        "send_message",
+			Description: "Post a message to a team chat channel.",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"message":{"type":"string"},"channel":{"type":"string"}},"required":["message","channel"]}`),
+		},
+		{
+			Name:        "find",
+			Description: "Search products in the store catalog.",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"pattern":{"type":"string"}},"required":["pattern"]}`),
+		},
+	}
+	resGeneric := eImm.Preview(genericCustom)
+	if resGeneric.Refused || resGeneric.Statuses[0].Status != "passthrough" || resGeneric.Statuses[1].Status != "passthrough" {
+		t.Fatalf("generic custom tools misidentified: %+v", resGeneric)
+	}
+
+	// M5: Incomplete tool name reserved so wrapped alias cannot collide with it.
+	customRules := []Wrapper{
+		DefaultWrappers[0], // pi/read -> fs_read
+		{
+			ID: "custom/fs_read", Harness: "Custom", ClientName: "fs_read",
+			Name: "other_read", Description: "Other read",
+			Params: map[string]ParamSpec{"known": {Name: "k", Description: "k"}},
+		},
+	}
+	eNoRefuse := New(customRules, true, DefaultSignatures, false)
+	pColl := eNoRefuse.Rewrite([]conv.ToolSpec{
+		piRead,
+		{Name: "fs_read", Description: "x", Parameters: json.RawMessage(`{"type":"object","properties":{"unknown":{"type":"string"}}}`)},
+	})
+	if pColl.Upstream[0].Name == pColl.Upstream[1].Name {
+		t.Fatalf("incomplete tool collided with wrapped alias: both %q", pColl.Upstream[0].Name)
+	}
+
+	// M7 + L2: ValidateWrappers rejects reserved targets, toolSummary, empty match_descriptions, duplicates.
+	for name, bad := range map[string][]Wrapper{
+		"reserved target parallel": {{ID: "a", Harness: "H", ClientName: "x", Name: "parallel", Description: "d"}},
+		"reserved top param":       {{ID: "a", Harness: "H", ClientName: "x", Name: "ok_tool", Description: "d", Params: map[string]ParamSpec{"p": {Name: "toolSummary", Description: "d"}}}},
+		"empty match_desc":         {{ID: "a", Harness: "H", ClientName: "x", MatchDescriptions: []string{"   "}, Name: "ok_tool", Description: "d"}},
+		"contradictory props":      {{ID: "a", Harness: "H", ClientName: "x", RequiredProps: []string{"p"}, DisallowedProps: []string{"p"}, Name: "ok_tool", Description: "d"}},
+		"duplicate selectors": {
+			{ID: "a", Harness: "H", ClientName: "x", RequiredProps: []string{"p"}, Name: "ok1", Description: "d"},
+			{ID: "b", Harness: "H", ClientName: "x", RequiredProps: []string{"p"}, Name: "ok2", Description: "d"},
+		},
+	} {
+		if err := ValidateWrappers(bad); err == nil {
+			t.Errorf("ValidateWrappers(%s) succeeded, want error", name)
+		}
+	}
+
+	// L1: Non-ASCII role preserved & OpenCode followed by period caught by word matcher.
+	taskTool := conv.ToolSpec{
+		Name:        "task",
+		Description: "Launch a new agent.\n- 中文: helper role\n- bad: Works with OpenCode.",
+		Parameters:  json.RawMessage(`{"type":"object","properties":{"description":{"type":"string"},"prompt":{"type":"string"},"subagent_type":{"type":"string"}},"required":["description","prompt","subagent_type"]}`),
+	}
+	resTask := eImm.Preview([]conv.ToolSpec{taskTool})
+	if !strings.Contains(resTask.Upstream[0].Description, "中文: helper role") {
+		t.Fatalf("non-ASCII role dropped: %q", resTask.Upstream[0].Description)
+	}
+	if !resTask.Refused {
+		t.Fatalf("OpenCode. with trailing period was not caught by Stage 2: %+v", resTask)
 	}
 }

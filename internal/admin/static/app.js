@@ -1197,9 +1197,9 @@ views.settings = (container, openTopic) => {
     general.replaceChildren(form);
   }
 
-  // computeLineDiff builds a compact line diff with 3 context lines around
-  // hunks, trimming common prefixes/suffixes so editing a few lines in a large
-  // JSON document stays instant.
+  // computeLineDiff uses Myers O((N+M)*D) diff after trimming common prefix
+  // and suffix lines, keeping sparse edits in multi-thousand-line JSON tables
+  // minimal and instantaneous.
   function computeLineDiff(beforeText, afterText) {
     const a = beforeText === "" ? [] : beforeText.split("\n");
     const b = afterText === "" ? [] : afterText.split("\n");
@@ -1213,33 +1213,68 @@ views.settings = (container, openTopic) => {
     const ops = [];
     for (let i = 0; i < p; i++) ops.push({ kind: "eq", text: a[i], aLine: i + 1, bLine: i + 1 });
 
-    const maxCells = 400000;
-    if (midA.length * midB.length <= maxCells) {
-      const m = midA.length, n = midB.length;
-      const dp = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
-      for (let i = m - 1; i >= 0; i--) {
-        for (let j = n - 1; j >= 0; j--) {
-          dp[i][j] = midA[i] === midB[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
-        }
-      }
-      let i = 0, j = 0;
-      while (i < m && j < n) {
-        if (midA[i] === midB[j]) {
-          ops.push({ kind: "eq", text: midA[i], aLine: p + i + 1, bLine: p + j + 1 });
-          i++; j++;
-        } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-          ops.push({ kind: "del", text: midA[i], aLine: p + i + 1 });
-          i++;
-        } else {
-          ops.push({ kind: "add", text: midB[j], bLine: p + j + 1 });
-          j++;
-        }
-      }
-      while (i < m) { ops.push({ kind: "del", text: midA[i], aLine: p + i + 1 }); i++; }
-      while (j < n) { ops.push({ kind: "add", text: midB[j], bLine: p + j + 1 }); j++; }
+    const m = midA.length, n = midB.length;
+    if (m === 0) {
+      for (let j = 0; j < n; j++) ops.push({ kind: "add", text: midB[j], bLine: p + j + 1 });
+    } else if (n === 0) {
+      for (let i = 0; i < m; i++) ops.push({ kind: "del", text: midA[i], aLine: p + i + 1 });
     } else {
-      for (let i = 0; i < midA.length; i++) ops.push({ kind: "del", text: midA[i], aLine: p + i + 1 });
-      for (let j = 0; j < midB.length; j++) ops.push({ kind: "add", text: midB[j], bLine: p + j + 1 });
+      const maxD = Math.min(m + n, 500);
+      const offset = maxD;
+      let v = new Int32Array(2 * maxD + 1);
+      const trace = [];
+      let foundD = -1;
+      for (let d = 0; d <= maxD; d++) {
+        trace.push(v.slice());
+        for (let k = -d; k <= d; k += 2) {
+          let x;
+          if (k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1])) {
+            x = v[offset + k + 1];
+          } else {
+            x = v[offset + k - 1] + 1;
+          }
+          let y = x - k;
+          while (x < m && y < n && midA[x] === midB[y]) { x++; y++; }
+          v[offset + k] = x;
+          if (x >= m && y >= n) { foundD = d; break; }
+        }
+        if (foundD >= 0) break;
+      }
+      if (foundD >= 0) {
+        const rev = [];
+        let x = m, y = n;
+        for (let d = foundD; d > 0; d--) {
+          const prevV = trace[d];
+          const k = x - y;
+          let prevK;
+          if (k === -d || (k !== d && prevV[offset + k - 1] < prevV[offset + k + 1])) {
+            prevK = k + 1;
+          } else {
+            prevK = k - 1;
+          }
+          const prevX = prevV[offset + prevK];
+          const prevY = prevX - prevK;
+          while (x > prevX && y > prevY) {
+            rev.push({ kind: "eq", text: midA[x - 1], aLine: p + x, bLine: p + y });
+            x--; y--;
+          }
+          if (x === prevX) {
+            rev.push({ kind: "add", text: midB[y - 1], bLine: p + y });
+            y--;
+          } else {
+            rev.push({ kind: "del", text: midA[x - 1], aLine: p + x });
+            x--;
+          }
+        }
+        while (x > 0 && y > 0) {
+          rev.push({ kind: "eq", text: midA[x - 1], aLine: p + x, bLine: p + y });
+          x--; y--;
+        }
+        for (let i = rev.length - 1; i >= 0; i--) ops.push(rev[i]);
+      } else {
+        for (let i = 0; i < m; i++) ops.push({ kind: "del", text: midA[i], aLine: p + i + 1 });
+        for (let j = 0; j < n; j++) ops.push({ kind: "add", text: midB[j], bLine: p + j + 1 });
+      }
     }
     for (let i = 0; i < s; i++) {
       ops.push({ kind: "eq", text: a[a.length - s + i], aLine: a.length - s + i + 1, bLine: b.length - s + i + 1 });
@@ -1378,9 +1413,22 @@ views.settings = (container, openTopic) => {
     const diffBox = h("div", { class: "diff-box" });
     let timer = null;
     let seq = 0;
+    let controller = null;
+
+    const cancelPending = () => {
+      seq++;
+      clearTimeout(timer);
+      timer = null;
+      if (controller) {
+        controller.abort();
+        controller = null;
+      }
+    };
 
     const run = async () => {
-      const mySeq = ++seq;
+      cancelPending();
+      if (!node.isConnected) return;
+      const mySeq = seq;
       let tools;
       try { tools = JSON.parse(inputArea.value); }
       catch (err) {
@@ -1397,34 +1445,45 @@ views.settings = (container, openTopic) => {
         diffBox.replaceChildren();
         return;
       }
+      controller = new AbortController();
+      const myController = controller;
       try {
-        const res = await api("POST", "tools/preview", { ...cfg, tools });
-        if (mySeq !== seq) return;
+        const res = await api("POST", "tools/preview", { ...cfg, tools }, { signal: myController.signal });
+        if (mySeq !== seq || !node.isConnected) return;
         const wrapped = (res.statuses || []).filter(x => x.status === "wrapped").length;
+        const incomplete = (res.statuses || []).filter(x => x.status === "incomplete").length;
         const passthrough = (res.statuses || []).filter(x => x.status === "passthrough").length;
         if (res.refused) {
           statusLine.className = "sub bad";
           statusLine.textContent = t("settings.tools.preview.refused", { reason: res.refusal_msg || "" });
+        } else if (incomplete > 0) {
+          statusLine.className = "sub warn";
+          statusLine.textContent = t("settings.tools.preview.ok_incomplete", { wrapped, incomplete, passthrough });
         } else {
           statusLine.className = "sub ok";
           statusLine.textContent = t("settings.tools.preview.ok", { wrapped, passthrough });
         }
-        renderDiffInto(diffBox, JSON.stringify(tools, null, 2), JSON.stringify(res.upstream || [], null, 2));
+        const baseTools = res.input || tools;
+        renderDiffInto(diffBox, JSON.stringify(baseTools, null, 2), JSON.stringify(res.upstream || [], null, 2));
       } catch (err) {
-        if (mySeq !== seq) return;
+        if (err && err.name === "AbortError") return;
+        if (mySeq !== seq || !node.isConnected) return;
         statusLine.className = "sub bad";
         statusLine.textContent = err.message;
         diffBox.replaceChildren();
+      } finally {
+        if (controller === myController) controller = null;
       }
     };
 
     const schedule = () => {
-      clearTimeout(timer);
+      cancelPending();
       timer = setTimeout(run, 250);
     };
     inputArea.addEventListener("input", schedule);
 
     const presetBtn = (key, label) => h("button", { type: "button", onclick: () => {
+      cancelPending();
       inputArea.value = JSON.stringify(presets[key], null, 2);
       run();
     } }, label);

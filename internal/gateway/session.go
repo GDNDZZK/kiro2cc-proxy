@@ -82,6 +82,12 @@ func (g *Gateway) start(ctx context.Context, r *run) (*activeTurn, *attemptFailu
 			return nil, failure
 		}
 		if snap.ToolsKey != toolsKeyForPlan(r.toolPlan) {
+			// Release any parked turn on the superseded session before opening
+			// a fresh session so MaxWorkers=1 callers do not hit 429.
+			g.cancelParked(ctx, snap.Account, snap.SessionID)
+			if ctx.Err() != nil {
+				return nil, g.cancelledOn(snap.Account, snap.SessionID)
+			}
 			// A new session on the same account: only a failure moves a
 			// conversation to another.
 			r.pin = snap.Account

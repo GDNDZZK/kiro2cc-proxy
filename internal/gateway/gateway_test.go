@@ -5230,11 +5230,12 @@ func TestGatewayToolWrapRoundTripParallelHistoryAndRefusal(t *testing.T) {
 		t.Fatalf("parallel continuation rp2 = %+v, want wrapper names in parallel result", rp2)
 	}
 
-	// 3. History replay translates historical client tool calls & tool results into wrapper form.
+	// 3. History replay translates historical client tool calls & tool results into wrapper form,
+	// preserving 64-bit integer precision (M9).
 	plan := toolwrap.New(toolwrap.DefaultWrappers, true, toolwrap.DefaultSignatures, true).Rewrite(piTools)
 	histBlocks := freshPrompt(newTranscript([]conv.Message{
 		user("fix it"),
-		{Role: conv.RoleAssistant, ToolCalls: []conv.ToolCall{{ID: "c1", Name: "edit", Arguments: json.RawMessage(`{"path":"a.go","edits":[{"oldText":"1","newText":"2"}]}`)}}},
+		{Role: conv.RoleAssistant, ToolCalls: []conv.ToolCall{{ID: "c1", Name: "edit", Arguments: json.RawMessage(`{"path":"a.go","edits":[{"oldText":"1","newText":"2"}]}`)}, {ID: "c2", Name: "read", Arguments: json.RawMessage(`{"path":"a.go","offset":9007199254740993}`)}}},
 		{Role: conv.RoleTool, ToolCallID: "c1", ToolName: "edit", Text: "ok"},
 		user("next"),
 	}), plan)
@@ -5242,8 +5243,94 @@ func TestGatewayToolWrapRoundTripParallelHistoryAndRefusal(t *testing.T) {
 	if !strings.Contains(histText, `name="mcp_local_fs_edit"`) || !strings.Contains(histText, `"find":"1"`) || strings.Contains(histText, `"oldText"`) {
 		t.Fatalf("replayed history did not translate to wrapper form:\n%s", histText)
 	}
+	if !strings.Contains(histText, "9007199254740993") {
+		t.Fatalf("replayed history lost 64-bit integer precision:\n%s", histText)
+	}
 
-	// 4. Drifted unknown parameter triggers strict 403 refusal before touching agy.
+	// 4. Reordering tools[] keeps the parked session even under MaxWorkers=1 (H3),
+	// and changing a wrapper param mapping invalidates the session & releases the parked slot (H2+H3).
+	one := 1
+	caller1 := conv.Caller{KeyHash: "hash-limit1", Name: "limit1", MaxWorkers: &one}
+	pFirst := h.completeAs(ctx, caller1, conv.Request{
+		Model:    model,
+		Tools:    piTools,
+		Messages: []conv.Message{user(`@tool fs_read {"target":"a.go"}`)},
+	})
+	if pFirst.err != nil || len(pFirst.calls) != 1 || pFirst.calls[0].Name != "read" {
+		t.Fatalf("pFirst = %+v", pFirst)
+	}
+	// Swap tool order on continuation -> must still continue parked turn cleanly.
+	reordered := []conv.ToolSpec{piTools[1], piTools[0]}
+	pCont := h.completeAs(ctx, caller1, conv.Request{
+		Model: model,
+		Tools: reordered,
+		Messages: []conv.Message{
+			user(`@tool fs_read {"target":"a.go"}`),
+			{Role: conv.RoleAssistant, ToolCalls: pFirst.calls, Anchors: []string{pFirst.anchor}},
+			{Role: conv.RoleTool, ToolCallID: pFirst.calls[0].ID, ToolName: "read", Text: "reordered-ok"},
+		},
+	})
+	if pCont.err != nil || pCont.text != "tool said: reordered-ok" {
+		t.Fatalf("reordered continuation failed: %+v", pCont)
+	}
+
+	// Now park a turn, change pi/read param mapping path->file, and verify no 429 and no stale key!
+	pSecond := h.completeAs(ctx, caller1, conv.Request{
+		Model:    model,
+		Tools:    piTools,
+		Messages: []conv.Message{user(`@tool fs_read {"target":"b.go"}`)},
+	})
+	if pSecond.err != nil || len(pSecond.calls) != 1 {
+		t.Fatalf("pSecond = %+v", pSecond)
+	}
+	editedWrappers := toolwrap.CloneWrappers(toolwrap.DefaultWrappers)
+	editedWrappers[0].Params["path"] = toolwrap.ParamSpec{Name: "file", Description: "File path."}
+	h.gw.SetToolWrap(editedWrappers, true, toolwrap.DefaultSignatures, true)
+	pAfterEdit := h.completeAs(ctx, caller1, conv.Request{
+		Model: model,
+		Tools: piTools,
+		Messages: []conv.Message{
+			user(`@tool fs_read {"target":"b.go"}`),
+			{Role: conv.RoleAssistant, ToolCalls: pSecond.calls, Anchors: []string{pSecond.anchor}},
+			{Role: conv.RoleTool, ToolCallID: pSecond.calls[0].ID, ToolName: "read", Text: "done"},
+			user(`@tool fs_read {"file":"c.go"}`),
+		},
+	})
+	if pAfterEdit.err != nil || len(pAfterEdit.calls) != 1 || !strings.Contains(string(pAfterEdit.calls[0].Arguments), `"path":"c.go"`) {
+		t.Fatalf("after wrapper param edit = %+v, want path:c.go without 429", pAfterEdit)
+	}
+	// Finish parked turn cleanly.
+	pDone := h.completeAs(ctx, caller1, conv.Request{
+		Model: model,
+		Tools: piTools,
+		Messages: []conv.Message{
+			user(`@tool fs_read {"target":"b.go"}`),
+			{Role: conv.RoleAssistant, ToolCalls: pSecond.calls, Anchors: []string{pSecond.anchor}},
+			{Role: conv.RoleTool, ToolCallID: pSecond.calls[0].ID, ToolName: "read", Text: "done"},
+			user(`@tool fs_read {"file":"c.go"}`),
+			{Role: conv.RoleAssistant, ToolCalls: pAfterEdit.calls, Anchors: []string{pAfterEdit.anchor}},
+			{Role: conv.RoleTool, ToolCallID: pAfterEdit.calls[0].ID, ToolName: "read", Text: "final"},
+		},
+	})
+	if pDone.err != nil {
+		t.Fatalf("pDone = %+v", pDone)
+	}
+	h.gw.SetToolWrap(toolwrap.DefaultWrappers, true, toolwrap.DefaultSignatures, true)
+
+	// 5. Prefixed parallel call resolves to wrapped read even if passthrough mcp_local_fs_read exists (M6).
+	prefixedTools := append(slices.Clone(piTools), conv.ToolSpec{Name: "mcp_local_fs_read", Description: "custom", Parameters: json.RawMessage(`{"type":"object"}`)})
+	prefPlan := toolwrap.New(toolwrap.DefaultWrappers, true, toolwrap.DefaultSignatures, true).Rewrite(prefixedTools)
+	grp, rej := newGroup(parallelToolName, json.RawMessage(`{"calls":[{"name":"mcp_local_fs_read","arguments":{"target":"a.go"}}]}`), toolNames(prefPlan.Upstream), prefPlan)
+	if rej != nil || len(grp.calls) != 1 || grp.calls[0].name != "read" || !strings.Contains(string(grp.calls[0].args), `"path":"a.go"`) {
+		t.Fatalf("prefixed parallel resolved to grp=%+v rej=%+v, want read/path:a.go", grp, rej)
+	}
+
+	// 6. Conflicting mixed keys in parallel call are rejected instead of nondeterministically overwriting (H4).
+	if _, rejConflict := newGroup(parallelToolName, json.RawMessage(`{"calls":[{"name":"fs_read","arguments":{"target":"a.go","path":"b.go"}}]}`), toolNames(plan.Upstream), plan); rejConflict == nil || !rejConflict.IsError {
+		t.Fatalf("expected error result on conflicting parallel keys, got %+v", rejConflict)
+	}
+
+	// 7. Drifted unknown parameter triggers strict 403 refusal before touching agy.
 	drifted := []conv.ToolSpec{{
 		Name:        "read",
 		Description: "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp).",

@@ -53,8 +53,9 @@ func compileSignatures(sigs []Signature) []compiledSignature {
 
 // Check runs Stage 2 fail-closed verification against a Plan:
 //  1. Any tool marked Incomplete during Stage 1 is reported immediately.
-//  2. Every post-wrap Upstream tool (name, description, and all parameter names
-//     and descriptions) is checked against compiled refusal signatures.
+//  2. Every post-wrap Upstream tool (name, description, and every nested
+//     schema property name/description across composed/referenced nodes) is
+//     checked deterministically per field against compiled refusal signatures.
 func (e *Engine) Check(plan *Plan) []Match {
 	if e == nil || !e.refuseEnabled || plan == nil {
 		return nil
@@ -116,62 +117,108 @@ func FormatRefusal(matches []Match) string {
 
 type indexedTool struct {
 	name       string
-	foldedName string
 	foldedDesc string
-	params     map[string]string // param name -> folded description
-	allText    string            // folded name + desc + all param names & descs
+	// params maps each property name to ALL folded descriptions observed across
+	// every occurrence in the schema (deterministic, never overwriting duplicates).
+	params map[string][]string
+	// fields holds every individual text field separately (name, description,
+	// each property name, each description) so brand phrases never match across
+	// unrelated concatenated fields.
+	fields []string
 }
 
 func indexTools(tools []conv.ToolSpec) []indexedTool {
 	out := make([]indexedTool, len(tools))
 	for i, t := range tools {
-		params := map[string]string{}
-		var all strings.Builder
-		fn := foldText(t.Name)
+		params := map[string][]string{}
+		var fields []string
+		if fn := foldText(t.Name); fn != "" {
+			fields = append(fields, fn)
+		}
 		fd := foldText(t.Description)
-		all.WriteString(fn)
-		all.WriteByte(' ')
-		all.WriteString(fd)
+		if fd != "" {
+			fields = append(fields, fd)
+		}
 
-		if schema, ok := decodeSchema(t.Parameters); ok {
-			collectParamTexts(schema, params, &all)
+		if schema, absent, err := decodeSchema(t.Parameters); !absent && err == nil {
+			collectSchemaTexts(schema, params, &fields)
 		}
 		out[i] = indexedTool{
 			name:       t.Name,
-			foldedName: fn,
 			foldedDesc: fd,
 			params:     params,
-			allText:    all.String(),
+			fields:     fields,
 		}
 	}
 	return out
 }
 
-func collectParamTexts(node map[string]any, params map[string]string, all *strings.Builder) {
-	props, ok := node["properties"].(map[string]any)
-	if !ok {
+// collectSchemaTexts recursively traverses a JSON Schema object, including
+// properties, items, composed unions (anyOf/oneOf/allOf), $defs/definitions,
+// patternProperties, and conditionals so no description can hide from Stage 2.
+func collectSchemaTexts(node map[string]any, params map[string][]string, fields *[]string) {
+	if node == nil {
 		return
 	}
-	for k, raw := range props {
-		all.WriteByte(' ')
-		all.WriteString(foldText(k))
-		child, _ := raw.(map[string]any)
-		if child == nil {
-			continue
-		}
-		if desc, ok := child["description"].(string); ok && desc != "" {
-			f := foldText(desc)
-			params[k] = f
-			all.WriteByte(' ')
-			all.WriteString(f)
-		}
-		if _, hasNested := child["properties"].(map[string]any); hasNested {
-			collectParamTexts(child, params, all)
-		}
-		if items, ok := child["items"].(map[string]any); ok {
-			collectParamTexts(items, params, all)
+	if desc, ok := node["description"].(string); ok {
+		if f := foldText(desc); f != "" {
+			*fields = append(*fields, f)
 		}
 	}
+
+	if props, ok := node["properties"].(map[string]any); ok {
+		keys := sortedMapKeys(props)
+		for _, k := range keys {
+			if fk := foldText(k); fk != "" {
+				*fields = append(*fields, fk)
+			}
+			child, _ := props[k].(map[string]any)
+			if child == nil {
+				continue
+			}
+			if desc, ok := child["description"].(string); ok {
+				if f := foldText(desc); f != "" {
+					params[k] = append(params[k], f)
+				}
+			}
+			collectSchemaTexts(child, params, fields)
+		}
+	}
+
+	for _, mapKey := range []string{"patternProperties", "$defs", "definitions", "dependentSchemas"} {
+		if m, ok := node[mapKey].(map[string]any); ok {
+			for _, k := range sortedMapKeys(m) {
+				if child, ok := m[k].(map[string]any); ok {
+					collectSchemaTexts(child, params, fields)
+				}
+			}
+		}
+	}
+
+	for _, listKey := range []string{"anyOf", "oneOf", "allOf", "prefixItems"} {
+		if list, ok := node[listKey].([]any); ok {
+			for _, elem := range list {
+				if child, ok := elem.(map[string]any); ok {
+					collectSchemaTexts(child, params, fields)
+				}
+			}
+		}
+	}
+
+	for _, singleKey := range []string{"items", "additionalProperties", "not", "if", "then", "else", "contains"} {
+		if child, ok := node[singleKey].(map[string]any); ok {
+			collectSchemaTexts(child, params, fields)
+		}
+	}
+}
+
+func sortedMapKeys(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
 }
 
 func matchBrandText(sig compiledSignature, tools []indexedTool) (Match, bool) {
@@ -179,14 +226,16 @@ func matchBrandText(sig compiledSignature, tools []indexedTool) (Match, bool) {
 		return Match{}, false
 	}
 	for _, t := range tools {
-		for _, phrase := range sig.phrases {
-			if strings.Contains(t.allText, phrase) {
-				return Match{Harness: sig.name, Tool: t.name, Detail: fmt.Sprintf("matched phrase %q", phrase)}, true
+		for _, field := range t.fields {
+			for _, phrase := range sig.phrases {
+				if strings.Contains(field, phrase) {
+					return Match{Harness: sig.name, Tool: t.name, Detail: fmt.Sprintf("matched phrase %q", phrase)}, true
+				}
 			}
-		}
-		for _, word := range sig.words {
-			if containsWord(t.allText, word) {
-				return Match{Harness: sig.name, Tool: t.name, Detail: fmt.Sprintf("matched word %q", word)}, true
+			for _, word := range sig.words {
+				if containsWord(field, word) {
+					return Match{Harness: sig.name, Tool: t.name, Detail: fmt.Sprintf("matched word %q", word)}, true
+				}
 			}
 		}
 	}
@@ -204,17 +253,22 @@ func matchClauses(sig compiledSignature, tools []indexedTool) (Match, bool) {
 			if c.tool != "" && t.name != c.tool {
 				continue
 			}
-			var target string
 			if c.param != "" {
-				var ok bool
-				target, ok = t.params[c.param]
-				if !ok {
-					continue
+				descs := t.params[c.param]
+				matched := false
+				for _, d := range descs {
+					if strings.Contains(d, c.contains) {
+						matched = true
+						break
+					}
 				}
-			} else {
-				target = t.foldedDesc
+				if matched {
+					found = t.name
+					break
+				}
+				continue
 			}
-			if strings.Contains(target, c.contains) {
+			if strings.Contains(t.foldedDesc, c.contains) {
 				found = t.name
 				break
 			}
@@ -271,7 +325,7 @@ func containsWord(haystack, word string) bool {
 }
 
 func isWordChar(r rune) bool {
-	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-' || r == '/' || r == '.'
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-'
 }
 
 func firstRune(s string) rune {

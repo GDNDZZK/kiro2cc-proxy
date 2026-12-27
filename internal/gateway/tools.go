@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -62,8 +63,17 @@ func allowedToolNames(tools []conv.ToolSpec) []string {
 // transports: an object at the top level, const as single-value enum,
 // string-literal anyOf as enum, and disjoint primitive anyOf as oneOf.
 func normalizeSchema(raw json.RawMessage) json.RawMessage {
-	var schema map[string]any
-	if len(raw) == 0 || json.Unmarshal(raw, &schema) != nil || schema == nil {
+	if len(raw) == 0 {
+		return json.RawMessage(`{"type":"object","properties":{},"additionalProperties":true}`)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var decoded any
+	if err := dec.Decode(&decoded); err != nil {
+		return json.RawMessage(`{"type":"object","properties":{},"additionalProperties":true}`)
+	}
+	schema, ok := decoded.(map[string]any)
+	if !ok || schema == nil {
 		return json.RawMessage(`{"type":"object","properties":{},"additionalProperties":true}`)
 	}
 	normalized, _ := normalizeNode(schema).(map[string]any)
@@ -223,8 +233,11 @@ func parseParallel(args json.RawMessage, known func(string) bool) ([]parallelCal
 		if name == "" {
 			return nil, fmt.Errorf("parallel.calls[%d].name must be a non-empty string", i)
 		}
-		if !known(name) {
-			name = strings.TrimPrefix(name, agy.ModelToolName(""))
+		// Prefer model-visible prefixed form (mcp_local_<name>) before bare
+		// shorthand so a passthrough tool named mcp_local_<x> cannot shadow
+		// a tool whose model-visible name is mcp_local_<x>.
+		if trimmed, hadPrefix := strings.CutPrefix(name, agy.ModelToolName("")); hadPrefix && known(trimmed) {
+			name = trimmed
 		}
 		if isInternalTool(name) || !known(name) {
 			return nil, fmt.Errorf("parallel.calls[%d] cannot invoke %s", i, call.Name)

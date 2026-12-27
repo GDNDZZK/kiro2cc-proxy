@@ -14,6 +14,26 @@ import (
 	"strings"
 )
 
+// reservedTargetNames cannot be chosen as upstream wrapper tool names because
+// they collide with gateway's internal parallel tool or agy's native tools.
+var reservedTargetNames = map[string]bool{
+	"parallel":       true,
+	"read_file":      true,
+	"run_command":    true,
+	"write_file":     true,
+	"edit_file":      true,
+	"send_message":   true,
+	"schedule":       true,
+	"search_web":     true,
+	"ask_question":   true,
+	"generate_image": true,
+	"update_steps":   true,
+	"run_workflow":   true,
+}
+
+// reservedTopLevelParam is stripped by agy and parseParallel as internal metadata.
+const reservedTopLevelParam = "toolSummary"
+
 // Wrapper defines one complete replacement rule for a known harness tool.
 type Wrapper struct {
 	ID                string               `json:"id"`
@@ -89,9 +109,10 @@ type ToolStatus struct {
 	Reason       string `json:"reason,omitempty"`
 }
 
-// ValidateWrappers rejects malformed wrapper tables before they are persisted.
+// ValidateWrappers rejects malformed, ambiguous, or reserved wrapper rules.
 func ValidateWrappers(wrappers []Wrapper) error {
 	seenIDs := map[string]bool{}
+	seenSelectors := map[string]string{}
 	for i, w := range wrappers {
 		if strings.TrimSpace(w.ID) == "" {
 			return fmt.Errorf("tool wrapper %d has an empty id", i+1)
@@ -109,9 +130,38 @@ func ValidateWrappers(wrappers []Wrapper) error {
 		if strings.TrimSpace(w.Name) == "" {
 			return fmt.Errorf("tool wrapper %q has an empty name", w.ID)
 		}
+		if reservedTargetNames[w.Name] {
+			return fmt.Errorf("tool wrapper %q target name %q is reserved", w.ID, w.Name)
+		}
 		if strings.TrimSpace(w.Description) == "" {
 			return fmt.Errorf("tool wrapper %q has an empty description", w.ID)
 		}
+		for _, md := range w.MatchDescriptions {
+			if foldText(md) == "" {
+				return fmt.Errorf("tool wrapper %q has an empty match_descriptions entry", w.ID)
+			}
+		}
+		reqSet := map[string]bool{}
+		for _, p := range w.RequiredProps {
+			if strings.TrimSpace(p) == "" {
+				return fmt.Errorf("tool wrapper %q has an empty required_props entry", w.ID)
+			}
+			reqSet[p] = true
+		}
+		for _, p := range w.DisallowedProps {
+			if strings.TrimSpace(p) == "" {
+				return fmt.Errorf("tool wrapper %q has an empty disallowed_props entry", w.ID)
+			}
+			if reqSet[p] {
+				return fmt.Errorf("tool wrapper %q lists %q in both required_props and disallowed_props", w.ID, p)
+			}
+		}
+		sel := selectorKey(w)
+		if prev, dup := seenSelectors[sel]; dup {
+			return fmt.Errorf("tool wrappers %q and %q have identical match selectors", prev, w.ID)
+		}
+		seenSelectors[sel] = w.ID
+
 		for _, ext := range w.Extracts {
 			if strings.TrimSpace(ext.Placeholder) == "" {
 				return fmt.Errorf("tool wrapper %q has an extract with empty placeholder", w.ID)
@@ -124,14 +174,30 @@ func ValidateWrappers(wrappers []Wrapper) error {
 				return fmt.Errorf("tool wrapper %q extract %q pattern must have a capturing group", w.ID, ext.Placeholder)
 			}
 		}
-		if err := validateParams(w.ID, w.Params); err != nil {
+		if err := validateParams(w.ID, w.Params, true); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func validateParams(scope string, params map[string]ParamSpec) error {
+func selectorKey(w Wrapper) string {
+	req := slices.Clone(w.RequiredProps)
+	slices.Sort(req)
+	req = slices.Compact(req)
+	dis := slices.Clone(w.DisallowedProps)
+	slices.Sort(dis)
+	dis = slices.Compact(dis)
+	mds := make([]string, len(w.MatchDescriptions))
+	for i, d := range w.MatchDescriptions {
+		mds[i] = foldText(d)
+	}
+	slices.Sort(mds)
+	mds = slices.Compact(mds)
+	return w.ClientName + "\x00" + strings.Join(req, ",") + "\x00" + strings.Join(dis, ",") + "\x00" + strings.Join(mds, "\x01")
+}
+
+func validateParams(scope string, params map[string]ParamSpec, topLevel bool) error {
 	seenTargets := map[string]string{}
 	for clientKey, spec := range params {
 		if strings.TrimSpace(clientKey) == "" {
@@ -140,11 +206,14 @@ func validateParams(scope string, params map[string]ParamSpec) error {
 		if strings.TrimSpace(spec.Name) == "" {
 			return fmt.Errorf("tool wrapper %q param %q has an empty target name", scope, clientKey)
 		}
+		if topLevel && spec.Name == reservedTopLevelParam {
+			return fmt.Errorf("tool wrapper %q param %q cannot target reserved top-level key %q", scope, clientKey, reservedTopLevelParam)
+		}
 		if prev, dup := seenTargets[spec.Name]; dup {
 			return fmt.Errorf("tool wrapper %q maps both %q and %q to %q", scope, prev, clientKey, spec.Name)
 		}
 		seenTargets[spec.Name] = clientKey
-		if err := validateParams(scope+"."+clientKey, spec.Props); err != nil {
+		if err := validateParams(scope+"."+clientKey, spec.Props, false); err != nil {
 			return err
 		}
 	}
@@ -161,17 +230,17 @@ func ValidateSignatures(sigs []Signature) error {
 			return fmt.Errorf("tool signature %q must list at least one phrase, word, or clause", s.Name)
 		}
 		for _, p := range s.Phrases {
-			if strings.TrimSpace(p) == "" {
+			if foldText(p) == "" {
 				return fmt.Errorf("tool signature %q has an empty phrase", s.Name)
 			}
 		}
 		for _, w := range s.Words {
-			if strings.TrimSpace(w) == "" {
+			if foldText(w) == "" {
 				return fmt.Errorf("tool signature %q has an empty word", s.Name)
 			}
 		}
 		for j, c := range s.Clauses {
-			if strings.TrimSpace(c.Contains) == "" {
+			if foldText(c.Contains) == "" {
 				return fmt.Errorf("tool signature %q clause %d has empty contains", s.Name, j+1)
 			}
 		}
@@ -183,6 +252,9 @@ func ValidateSignatures(sigs []Signature) error {
 func CloneWrappers(in []Wrapper) []Wrapper {
 	if in == nil {
 		return nil
+	}
+	if len(in) == 0 {
+		return []Wrapper{}
 	}
 	raw, _ := json.Marshal(in)
 	var out []Wrapper
@@ -207,4 +279,8 @@ func CloneSignatures(in []Signature) []Signature {
 	return out
 }
 
-var errUnknownParam = errors.New("unknown parameter")
+var (
+	errUnknownParam    = errors.New("unknown parameter")
+	errUnsupportedNode = errors.New("unsupported schema construct")
+	errKeyConflict     = errors.New("conflicting argument keys")
+)

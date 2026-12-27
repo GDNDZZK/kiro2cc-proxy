@@ -331,10 +331,16 @@ func decodeSettings(raw []byte, s *Settings) error {
 		s.HarnessSignatures = nil
 	}
 	if stored.ToolWrappers != nil {
-		s.ToolWrappers = nil
+		if bytes.Equal(bytes.TrimSpace(stored.ToolWrappers), []byte("null")) {
+			return errors.New("tool_wrappers cannot be null")
+		}
+		s.ToolWrappers = []toolwrap.Wrapper{}
 	}
 	if stored.ToolSignatures != nil {
-		s.ToolSignatures = nil
+		if bytes.Equal(bytes.TrimSpace(stored.ToolSignatures), []byte("null")) {
+			return errors.New("tool_signatures cannot be null")
+		}
+		s.ToolSignatures = []toolwrap.Signature{}
 	}
 	hasEgressRules := stored.EgressRules != nil && !bytes.Equal(bytes.TrimSpace(stored.EgressRules), []byte("null"))
 	if hasEgressRules {
@@ -531,6 +537,11 @@ func (c *Control) migrateAccountDir(a store.Account) error {
 func (c *Control) Settings() Settings {
 	c.mu.Lock()
 	s := c.settings
+	s.Prices = slices.Clone(s.Prices)
+	s.EgressRules = slices.Clone(s.EgressRules)
+	s.HarnessSignatures = slices.Clone(s.HarnessSignatures)
+	s.ToolWrappers = toolwrap.CloneWrappers(s.ToolWrappers)
+	s.ToolSignatures = toolwrap.CloneSignatures(s.ToolSignatures)
 	s.WarmupModels = maps.Clone(s.WarmupModels)
 	c.mu.Unlock()
 	if s.WarmupModels == nil {
@@ -556,9 +567,13 @@ func (c *Control) UpdateSettings(ctx context.Context, s Settings) error {
 	}
 	if s.ToolWrappers == nil {
 		s.ToolWrappers = c.Settings().ToolWrappers
+	} else {
+		s.ToolWrappers = toolwrap.CloneWrappers(s.ToolWrappers)
 	}
 	if s.ToolSignatures == nil {
 		s.ToolSignatures = c.Settings().ToolSignatures
+	} else {
+		s.ToolSignatures = toolwrap.CloneSignatures(s.ToolSignatures)
 	}
 	s.WarmupModels = cleanWarmupModels(s.WarmupModels)
 	if err := s.validate(); err != nil {

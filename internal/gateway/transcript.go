@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -83,11 +84,14 @@ func messageKey(m conv.Message) string {
 	return hashString(string(raw))
 }
 
-// canonicalJSON re-encodes a JSON value with sorted keys and no whitespace,
-// so clients that re-serialize arguments still match.
+// canonicalJSON re-encodes a JSON value with sorted keys and no whitespace
+// while preserving exact numeric literals, so clients that re-serialize
+// arguments still match without rounding 64-bit integers.
 func canonicalJSON(raw json.RawMessage) string {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
 	var value any
-	if err := json.Unmarshal(raw, &value); err != nil {
+	if err := dec.Decode(&value); err != nil {
 		return string(raw)
 	}
 	out, _ := json.Marshal(value)
@@ -176,7 +180,10 @@ func renderMessage(m conv.Message, mediaBase int, plan *toolwrap.Plan) string {
 			parts = append(parts, "<assistant>\n"+text+"\n</assistant>")
 		}
 		for _, call := range m.ToolCalls {
-			upName, upArgs := plan.ToUpstream(call.Name, call.Arguments)
+			upName, upArgs, err := plan.ToUpstream(call.Name, call.Arguments)
+			if err != nil {
+				upName, upArgs = plan.ToUpstreamName(call.Name), call.Arguments
+			}
 			parts = append(parts, fmt.Sprintf("<assistant-tool-call name=%q id=%q>\n%s\n</assistant-tool-call>", modelToolName(upName), call.ID, canonicalJSON(withToolSummary(upArgs))))
 		}
 		return strings.Join(parts, "\n\n")
@@ -202,16 +209,17 @@ const toolSummaryParam = "toolSummary"
 
 // withToolSummary adds an empty toolSummary to a past call's arguments, so
 // history shows calls as the model must make them. The value is fixed to
-// keep replays byte-identical for prompt caching.
+// keep replays byte-identical for prompt caching; json.RawMessage keeps
+// every other argument's exact numeric representation intact.
 func withToolSummary(args json.RawMessage) json.RawMessage {
-	var object map[string]any
+	var object map[string]json.RawMessage
 	if json.Unmarshal(args, &object) != nil || object == nil {
 		return args
 	}
 	if _, ok := object[toolSummaryParam]; ok {
 		return args
 	}
-	object[toolSummaryParam] = ""
+	object[toolSummaryParam] = json.RawMessage(`""`)
 	out, _ := json.Marshal(object) // decoded JSON always re-encodes
 	return out
 }

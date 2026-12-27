@@ -186,6 +186,7 @@
   "settings.tools.preview.input": "Sample client tools[] JSON",
   "settings.tools.preview.output": "Upstream diff (client → wrapped)",
   "settings.tools.preview.ok": "Allowed ({wrapped} wrapped, {passthrough} passthrough)",
+  "settings.tools.preview.ok_incomplete": "Allowed ({wrapped} wrapped, {incomplete} incomplete, {passthrough} passthrough)",
   "settings.tools.preview.refused": "Refused (403): {reason}",
   "settings.tools.preview.invalid": "Sample tools JSON is invalid: {error}",
   "settings.tools.preview.preset.pi": "pi",

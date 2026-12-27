@@ -60,11 +60,14 @@ func newCallID(prefix string) string {
 	return prefix + strings.ToLower(rand.Text()[:20])
 }
 
-// newGroup builds the group for one MCP call. A malformed parallel call is
-// answered at once with an error result for the model.
+// newGroup builds the group for one MCP call. A malformed parallel call or
+// conflicting translated argument key is answered at once with an error result.
 func newGroup(name string, args json.RawMessage, known map[string]bool, plan *toolwrap.Plan) (*callGroup, *bridge.Result) {
 	if name != parallelToolName {
-		clientName, clientArgs := plan.ToClient(name, args)
+		clientName, clientArgs, err := plan.ToClient(name, args)
+		if err != nil {
+			return nil, &bridge.Result{Text: "Error: " + err.Error(), IsError: true}
+		}
 		return &callGroup{
 			id:    newCallID("call_"),
 			calls: []*pendingCall{{id: newCallID("call_"), name: clientName, upstreamName: name, args: clientArgs}},
@@ -77,7 +80,10 @@ func newGroup(name string, args json.RawMessage, known map[string]bool, plan *to
 	}
 	group := &callGroup{id: newCallID("batch_"), parallel: true, done: make(chan struct{})}
 	for _, call := range calls {
-		clientName, clientArgs := plan.ToClient(call.Name, call.Arguments)
+		clientName, clientArgs, err := plan.ToClient(call.Name, call.Arguments)
+		if err != nil {
+			return nil, &bridge.Result{Text: "Error: " + err.Error(), IsError: true}
+		}
 		group.calls = append(group.calls, &pendingCall{id: newCallID("call_"), name: clientName, upstreamName: call.Name, args: clientArgs})
 	}
 	return group, nil

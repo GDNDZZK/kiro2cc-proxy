@@ -1,6 +1,7 @@
 package toolwrap
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -13,13 +14,22 @@ import (
 	"agyrelay/internal/conv"
 )
 
-// reservedNames cannot be assigned as upstream wrapper names.
-var reservedNames = map[string]bool{
-	"parallel": true,
+const maxRenderedDescBytes = 16 * 1024
+
+// unsupportedSchemaKeywords cannot be rewritten losslessly without full JSON
+// Schema resolution; when present inside a matched tool (or containing nested
+// object/required/description fields), strict wrapping marks the tool Incomplete.
+var unsupportedDirectKeywords = []string{
+	"$ref", "$defs", "definitions", "patternProperties",
+	"dependentRequired", "dependentSchemas", "prefixItems",
+	"not", "if", "then", "else", "contains",
 }
 
+var composedKeywords = []string{"anyOf", "oneOf", "allOf"}
+
 // Engine compiles a set of Wrapper rules and Signature rules for reuse across
-// requests. A nil Engine is a no-op passthrough.
+// requests. All owned data is deep-copied on construction so Engine is
+// immutable and safe for concurrent use.
 type Engine struct {
 	wrapEnabled   bool
 	refuseEnabled bool
@@ -38,16 +48,16 @@ type compiledExtract struct {
 	re   *regexp.Regexp
 }
 
-// New compiles wrappers and signatures into an immutable Engine.
-// Callers should validate inputs first; invalid patterns are skipped defensively.
+// New compiles immutable deep copies of wrappers and signatures into an Engine.
 func New(wrappers []Wrapper, wrapEnabled bool, signatures []Signature, refuseEnabled bool) *Engine {
 	e := &Engine{
 		wrapEnabled:   wrapEnabled,
 		refuseEnabled: refuseEnabled,
 	}
 	if wrapEnabled {
-		e.wrappers = make([]compiledWrapper, 0, len(wrappers))
-		for _, w := range wrappers {
+		owned := CloneWrappers(wrappers)
+		e.wrappers = make([]compiledWrapper, 0, len(owned))
+		for _, w := range owned {
 			cw := compiledWrapper{
 				raw:        w,
 				matchDescs: make([]string, len(w.MatchDescriptions)),
@@ -66,7 +76,7 @@ func New(wrappers []Wrapper, wrapEnabled bool, signatures []Signature, refuseEna
 		}
 	}
 	if refuseEnabled {
-		e.signatures = compileSignatures(signatures)
+		e.signatures = compileSignatures(CloneSignatures(signatures))
 	}
 	return e
 }
@@ -77,7 +87,7 @@ type Plan struct {
 	Upstream   []conv.ToolSpec
 	Statuses   []ToolStatus
 	Incomplete []Incomplete
-	Key        string // deterministic fingerprint of the mapping for session toolsKey
+	Key        string // canonical, order-independent fingerprint of effective wrapper contracts
 
 	toUpstream map[string]*toolMapping // clientName -> mapping
 	toClient   map[string]*toolMapping // upstreamName -> mapping
@@ -113,27 +123,60 @@ func (e *Engine) Rewrite(tools []conv.ToolSpec) *Plan {
 		return Passthrough(tools)
 	}
 
-	// Track names already owned by passthrough tools so wrapper aliases never collide.
+	// Pass 1: decode schemas, match rules, and run strict schema rewrites
+	// BEFORE allocating aliases, so every final passthrough AND incomplete
+	// tool name is reserved up front and cannot collide with an alias.
+	type prepared struct {
+		tool       conv.ToolSpec
+		matched    *compiledWrapper
+		rewritten  json.RawMessage
+		fwdParams  map[string]*paramMapping
+		revParams  map[string]*paramMapping
+		incomplete error
+	}
+	items := make([]prepared, len(tools))
 	usedNames := map[string]bool{}
-	for name := range reservedNames {
+	for name := range reservedTargetNames {
 		usedNames[name] = true
 	}
 
-	type candidate struct {
-		tool    conv.ToolSpec
-		matched *compiledWrapper
-		schema  map[string]any
-		hasObj  bool
-	}
-	cands := make([]candidate, len(tools))
 	for i, tool := range tools {
-		schema, hasObj := decodeSchema(tool.Parameters)
-		matched := e.matchWrapper(tool, schema, hasObj)
-		cands[i] = candidate{tool: tool, matched: matched, schema: schema, hasObj: hasObj}
+		schema, absent, decodeErr := decodeSchema(tool.Parameters)
+		matched := e.matchWrapper(tool, schema, absent, decodeErr)
+		item := prepared{tool: tool, matched: matched}
 		if matched == nil {
 			usedNames[tool.Name] = true
+			items[i] = item
+			continue
 		}
+		if decodeErr != nil {
+			item.incomplete = decodeErr
+			usedNames[tool.Name] = true
+			items[i] = item
+			continue
+		}
+		rewrittenSchema, fwdParams, revParams, err := rewriteSchema(schema, absent, matched.raw.Params)
+		if err != nil {
+			item.incomplete = err
+			usedNames[tool.Name] = true
+			items[i] = item
+			continue
+		}
+		item.rewritten = rewrittenSchema
+		item.fwdParams = fwdParams
+		item.revParams = revParams
+		items[i] = item
 	}
+
+	// Pass 2: allocate collision-free upstream names in deterministic client-name
+	// order so reordering tools[] produces identical aliases and fingerprints.
+	order := make([]int, len(items))
+	for i := range items {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int {
+		return strings.Compare(items[a].tool.Name, items[b].tool.Name)
+	})
 
 	p := &Plan{
 		Upstream:   make([]conv.ToolSpec, len(tools)),
@@ -142,53 +185,52 @@ func (e *Engine) Rewrite(tools []conv.ToolSpec) *Plan {
 		toClient:   map[string]*toolMapping{},
 	}
 
-	for i, c := range cands {
-		if c.matched == nil {
-			p.Upstream[i] = c.tool
-			p.Statuses[i] = ToolStatus{ClientName: c.tool.Name, UpstreamName: c.tool.Name, Status: "passthrough"}
+	for _, i := range order {
+		it := items[i]
+		if it.matched == nil {
+			p.Upstream[i] = it.tool
+			p.Statuses[i] = ToolStatus{ClientName: it.tool.Name, UpstreamName: it.tool.Name, Status: "passthrough"}
 			continue
 		}
-
-		rewrittenSchema, fwdParams, revParams, err := rewriteSchema(c.schema, c.hasObj, c.matched.raw.Params)
-		if err != nil {
-			p.Upstream[i] = c.tool
+		if it.incomplete != nil {
+			p.Upstream[i] = it.tool
 			p.Incomplete = append(p.Incomplete, Incomplete{
-				Tool:    c.tool.Name,
-				RuleID:  c.matched.raw.ID,
-				Harness: c.matched.raw.Harness,
-				Reason:  err.Error(),
+				Tool:    it.tool.Name,
+				RuleID:  it.matched.raw.ID,
+				Harness: it.matched.raw.Harness,
+				Reason:  it.incomplete.Error(),
 			})
 			p.Statuses[i] = ToolStatus{
-				ClientName:   c.tool.Name,
-				UpstreamName: c.tool.Name,
-				RuleID:       c.matched.raw.ID,
-				Harness:      c.matched.raw.Harness,
+				ClientName:   it.tool.Name,
+				UpstreamName: it.tool.Name,
+				RuleID:       it.matched.raw.ID,
+				Harness:      it.matched.raw.Harness,
 				Status:       "incomplete",
-				Reason:       err.Error(),
+				Reason:       it.incomplete.Error(),
 			}
 			continue
 		}
 
-		upName := allocateName(c.matched.raw.Name, usedNames)
-		desc := renderDescription(c.matched.raw.Description, c.tool.Description, c.matched.extracts)
+		upName := allocateName(it.matched.raw.Name, usedNames)
+		desc := renderDescription(it.matched.raw.Description, it.tool.Description, it.matched.extracts)
 		p.Upstream[i] = conv.ToolSpec{
 			Name:        upName,
 			Description: desc,
-			Parameters:  rewrittenSchema,
+			Parameters:  it.rewritten,
 		}
 		m := &toolMapping{
-			clientName:   c.tool.Name,
+			clientName:   it.tool.Name,
 			upstreamName: upName,
-			fwdParams:    fwdParams,
-			revParams:    revParams,
+			fwdParams:    it.fwdParams,
+			revParams:    it.revParams,
 		}
-		p.toUpstream[c.tool.Name] = m
+		p.toUpstream[it.tool.Name] = m
 		p.toClient[upName] = m
 		p.Statuses[i] = ToolStatus{
-			ClientName:   c.tool.Name,
+			ClientName:   it.tool.Name,
 			UpstreamName: upName,
-			RuleID:       c.matched.raw.ID,
-			Harness:      c.matched.raw.Harness,
+			RuleID:       it.matched.raw.ID,
+			Harness:      it.matched.raw.Harness,
 			Status:       "wrapped",
 		}
 	}
@@ -199,28 +241,37 @@ func (e *Engine) Rewrite(tools []conv.ToolSpec) *Plan {
 
 // ToUpstream translates a client tool call (name + JSON args) into its
 // upstream wrapper form for history/delta rendering.
-func (p *Plan) ToUpstream(name string, args json.RawMessage) (string, json.RawMessage) {
+func (p *Plan) ToUpstream(name string, args json.RawMessage) (string, json.RawMessage, error) {
 	if p == nil || len(p.toUpstream) == 0 {
-		return name, args
+		return name, args, nil
 	}
 	m, ok := p.toUpstream[name]
 	if !ok {
-		return name, args
+		return name, args, nil
 	}
-	return m.upstreamName, translateArgs(args, m.fwdParams, true)
+	translated, err := translateArgs(args, m.fwdParams, true)
+	if err != nil {
+		return "", nil, err
+	}
+	return m.upstreamName, translated, nil
 }
 
 // ToClient translates an upstream wrapper tool call back into the client's
-// exact original tool name and JSON parameter keys.
-func (p *Plan) ToClient(name string, args json.RawMessage) (string, json.RawMessage) {
+// exact original tool name and JSON parameter keys. Returns an error if two
+// input keys map to the same destination key (e.g. mixed wrapper + original key).
+func (p *Plan) ToClient(name string, args json.RawMessage) (string, json.RawMessage, error) {
 	if p == nil || len(p.toClient) == 0 {
-		return name, args
+		return name, args, nil
 	}
 	m, ok := p.toClient[name]
 	if !ok {
-		return name, args
+		return name, args, nil
 	}
-	return m.clientName, translateArgs(args, m.revParams, false)
+	translated, err := translateArgs(args, m.revParams, false)
+	if err != nil {
+		return "", nil, err
+	}
+	return m.clientName, translated, nil
 }
 
 // ToUpstreamName translates a client tool name to its upstream wrapper name.
@@ -234,12 +285,16 @@ func (p *Plan) ToUpstreamName(name string) string {
 	return name
 }
 
-func (e *Engine) matchWrapper(tool conv.ToolSpec, schema map[string]any, hasObj bool) *compiledWrapper {
+func (e *Engine) matchWrapper(tool conv.ToolSpec, schema map[string]any, absent bool, decodeErr error) *compiledWrapper {
+	hasObj := !absent && decodeErr == nil
 	props := schemaProps(schema, hasObj)
 	foldedDesc := foldText(tool.Description)
 
-	// Score candidates so more specific rules (with description hints / more
-	// required props) win cleanly over generic ones.
+	// When a tool's schema is malformed or has no properties map at all, a rule
+	// with explicit description fingerprints can still identify the harness tool
+	// so Stage 1 marks it Incomplete instead of letting a broken schema pass.
+	brokenSchema := decodeErr != nil || (hasObj && props == nil)
+
 	var best *compiledWrapper
 	bestScore := -1
 	for i := range e.wrappers {
@@ -247,14 +302,16 @@ func (e *Engine) matchWrapper(tool conv.ToolSpec, schema map[string]any, hasObj 
 		if cw.raw.ClientName != tool.Name {
 			continue
 		}
-		if !hasAllProps(props, cw.raw.RequiredProps) {
-			continue
-		}
-		if hasAnyProp(props, cw.raw.DisallowedProps) {
-			continue
-		}
 		if !containsAll(foldedDesc, cw.matchDescs) {
 			continue
+		}
+		if !brokenSchema || len(cw.matchDescs) == 0 {
+			if !hasAllProps(props, cw.raw.RequiredProps) {
+				continue
+			}
+			if hasAnyProp(props, cw.raw.DisallowedProps) {
+				continue
+			}
 		}
 		score := len(cw.matchDescs)*100 + len(cw.raw.RequiredProps)*10 + len(cw.raw.DisallowedProps)
 		if score > bestScore {
@@ -265,15 +322,24 @@ func (e *Engine) matchWrapper(tool conv.ToolSpec, schema map[string]any, hasObj 
 	return best
 }
 
-func decodeSchema(raw json.RawMessage) (map[string]any, bool) {
-	if len(raw) == 0 {
-		return nil, false
+// decodeSchema parses a JSON Schema object while preserving exact numeric literals.
+// absent is true only when raw is empty; malformed or non-object schemas return an error.
+func decodeSchema(raw json.RawMessage) (obj map[string]any, absent bool, err error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, true, nil
 	}
-	var obj map[string]any
-	if json.Unmarshal(raw, &obj) != nil || obj == nil {
-		return nil, false
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var val any
+	if err := dec.Decode(&val); err != nil {
+		return nil, false, fmt.Errorf("invalid schema JSON: %w", err)
 	}
-	return obj, true
+	m, ok := val.(map[string]any)
+	if !ok || m == nil {
+		return nil, false, fmt.Errorf("%w: schema must be a JSON object", errUnsupportedNode)
+	}
+	return m, false, nil
 }
 
 func schemaProps(schema map[string]any, hasObj bool) map[string]any {
@@ -325,8 +391,14 @@ func allocateName(desired string, used map[string]bool) string {
 	}
 }
 
+// renderDescription performs a single-pass template substitution so extracted
+// runtime values are treated as literal data and never re-expanded by later
+// extracts. Output length is bounded to prevent amplification.
 func renderDescription(tmpl, origDesc string, extracts []compiledExtract) string {
-	out := tmpl
+	if len(extracts) == 0 {
+		return strings.TrimSpace(tmpl)
+	}
+	replArgs := make([]string, 0, len(extracts)*2)
 	for _, ext := range extracts {
 		var val string
 		if ext.spec.Multi {
@@ -350,13 +422,17 @@ func renderDescription(tmpl, origDesc string, extracts []compiledExtract) string
 		if val == "" {
 			val = ext.spec.Default
 		}
-		out = strings.ReplaceAll(out, "{{"+ext.spec.Placeholder+"}}", val)
+		replArgs = append(replArgs, "{{"+ext.spec.Placeholder+"}}", val)
 	}
-	return strings.TrimSpace(out)
+	out := strings.TrimSpace(strings.NewReplacer(replArgs...).Replace(tmpl))
+	if len(out) > maxRenderedDescBytes {
+		out = out[:maxRenderedDescBytes]
+	}
+	return out
 }
 
-func rewriteSchema(schema map[string]any, hasObj bool, specs map[string]ParamSpec) (json.RawMessage, map[string]*paramMapping, map[string]*paramMapping, error) {
-	if !hasObj {
+func rewriteSchema(schema map[string]any, absent bool, specs map[string]ParamSpec) (json.RawMessage, map[string]*paramMapping, map[string]*paramMapping, error) {
+	if absent {
 		return json.RawMessage(`{"type":"object","properties":{}}`), nil, nil, nil
 	}
 	rewritten, fwd, rev, err := rewriteObjectNode(schema, specs, "")
@@ -370,61 +446,127 @@ func rewriteSchema(schema map[string]any, hasObj bool, specs map[string]ParamSpe
 	return out, fwd, rev, nil
 }
 
-func rewriteObjectNode(node map[string]any, specs map[string]ParamSpec, pathPrefix string) (map[string]any, map[string]*paramMapping, map[string]*paramMapping, error) {
-	out := cloneMap(node)
-	rawProps, hasProps := node["properties"].(map[string]any)
-	if !hasProps || len(rawProps) == 0 {
-		return out, nil, nil, nil
+func checkUnsupportedKeywords(node map[string]any, pathPrefix string) error {
+	for _, kw := range unsupportedDirectKeywords {
+		if _, exists := node[kw]; exists {
+			return fmt.Errorf("%w %q at %q", errUnsupportedNode, kw, strings.TrimSuffix(pathPrefix, "."))
+		}
 	}
-
-	// Strict mode: every incoming property MUST be covered by specs.
-	keys := make([]string, 0, len(rawProps))
-	for k := range rawProps {
-		keys = append(keys, k)
+	if ap, exists := node["additionalProperties"]; exists {
+		if _, isBool := ap.(bool); !isBool {
+			return fmt.Errorf("%w non-boolean additionalProperties at %q", errUnsupportedNode, strings.TrimSuffix(pathPrefix, "."))
+		}
 	}
-	slices.Sort(keys)
-
-	newProps := make(map[string]any, len(rawProps))
-	fwd := make(map[string]*paramMapping, len(rawProps))
-	rev := make(map[string]*paramMapping, len(rawProps))
-	keyRename := make(map[string]string, len(rawProps))
-
-	for _, clientKey := range keys {
-		spec, ok := specs[clientKey]
+	for _, kw := range composedKeywords {
+		raw, exists := node[kw]
+		if !exists {
+			continue
+		}
+		list, ok := raw.([]any)
 		if !ok {
-			return nil, nil, nil, fmt.Errorf("%w %q", errUnknownParam, pathPrefix+clientKey)
+			return fmt.Errorf("%w %q at %q", errUnsupportedNode, kw, strings.TrimSuffix(pathPrefix, "."))
 		}
-		child, _ := rawProps[clientKey].(map[string]any)
-		rewrittenChild, childFwd, childRev, err := rewritePropertyNode(child, spec, pathPrefix+clientKey+".")
-		if err != nil {
-			return nil, nil, nil, err
+		if err := validateSimpleUnionBranches(list, kw, pathPrefix); err != nil {
+			return err
 		}
-		newProps[spec.Name] = rewrittenChild
-		keyRename[clientKey] = spec.Name
-		pm := &paramMapping{
-			clientKey:   clientKey,
-			upstreamKey: spec.Name,
-			fwdProps:    childFwd,
-			revProps:    childRev,
-		}
-		fwd[clientKey] = pm
-		rev[spec.Name] = pm
 	}
-	out["properties"] = newProps
+	return nil
+}
 
-	if reqList, ok := node["required"].([]any); ok {
+// validateSimpleUnionBranches allows simple scalar/literal unions (such as
+// `anyOf: [{type:"string"}, {type:"null"}]`), while rejecting branches that
+// carry object properties, required lists, descriptions, or nested references
+// that strict rewriting cannot translate losslessly.
+func validateSimpleUnionBranches(branches []any, kw, pathPrefix string) error {
+	for _, b := range branches {
+		m, ok := b.(map[string]any)
+		if !ok {
+			return fmt.Errorf("%w %q non-object branch at %q", errUnsupportedNode, kw, strings.TrimSuffix(pathPrefix, "."))
+		}
+		for _, forbidden := range []string{"properties", "required", "description", "items", "$ref", "$defs", "definitions", "anyOf", "oneOf", "allOf"} {
+			if _, exists := m[forbidden]; exists {
+				return fmt.Errorf("%w %q.%s at %q", errUnsupportedNode, kw, forbidden, strings.TrimSuffix(pathPrefix, "."))
+			}
+		}
+	}
+	return nil
+}
+
+func rewriteObjectNode(node map[string]any, specs map[string]ParamSpec, pathPrefix string) (map[string]any, map[string]*paramMapping, map[string]*paramMapping, error) {
+	if typ, exists := node["type"]; exists && typ != "object" {
+		return nil, nil, nil, fmt.Errorf("%w: expected object type at %q, got %v", errUnsupportedNode, strings.TrimSuffix(pathPrefix, "."), typ)
+	}
+	if err := checkUnsupportedKeywords(node, pathPrefix); err != nil {
+		return nil, nil, nil, err
+	}
+
+	out := cloneMap(node)
+	rawPropsVal, propsExist := node["properties"]
+	var rawProps map[string]any
+	if propsExist {
+		var ok bool
+		rawProps, ok = rawPropsVal.(map[string]any)
+		if !ok {
+			return nil, nil, nil, fmt.Errorf("%w: properties must be an object at %q", errUnsupportedNode, strings.TrimSuffix(pathPrefix, "."))
+		}
+	}
+
+	keyRename := map[string]string{}
+	var fwd, rev map[string]*paramMapping
+	if len(rawProps) > 0 {
+		keys := make([]string, 0, len(rawProps))
+		for k := range rawProps {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+
+		newProps := make(map[string]any, len(rawProps))
+		fwd = make(map[string]*paramMapping, len(rawProps))
+		rev = make(map[string]*paramMapping, len(rawProps))
+
+		for _, clientKey := range keys {
+			spec, ok := specs[clientKey]
+			if !ok {
+				return nil, nil, nil, fmt.Errorf("%w %q", errUnknownParam, pathPrefix+clientKey)
+			}
+			child, ok := rawProps[clientKey].(map[string]any)
+			if !ok || child == nil {
+				return nil, nil, nil, fmt.Errorf("%w: property %q must be a schema object", errUnsupportedNode, pathPrefix+clientKey)
+			}
+			rewrittenChild, childFwd, childRev, err := rewritePropertyNode(child, spec, pathPrefix+clientKey+".")
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			newProps[spec.Name] = rewrittenChild
+			keyRename[clientKey] = spec.Name
+			pm := &paramMapping{
+				clientKey:   clientKey,
+				upstreamKey: spec.Name,
+				fwdProps:    childFwd,
+				revProps:    childRev,
+			}
+			fwd[clientKey] = pm
+			rev[spec.Name] = pm
+		}
+		out["properties"] = newProps
+	}
+
+	if reqVal, reqExists := node["required"]; reqExists {
+		reqList, ok := reqVal.([]any)
+		if !ok {
+			return nil, nil, nil, fmt.Errorf("%w: required must be an array at %q", errUnsupportedNode, strings.TrimSuffix(pathPrefix, "."))
+		}
 		newReq := make([]any, 0, len(reqList))
 		for _, item := range reqList {
 			name, ok := item.(string)
 			if !ok {
-				newReq = append(newReq, item)
-				continue
+				return nil, nil, nil, fmt.Errorf("%w: non-string entry in required at %q", errUnsupportedNode, strings.TrimSuffix(pathPrefix, "."))
 			}
-			if renamed, exists := keyRename[name]; exists {
-				newReq = append(newReq, renamed)
-			} else {
+			renamed, exists := keyRename[name]
+			if !exists {
 				return nil, nil, nil, fmt.Errorf("%w %q in required", errUnknownParam, pathPrefix+name)
 			}
+			newReq = append(newReq, renamed)
 		}
 		out["required"] = newReq
 	}
@@ -432,8 +574,8 @@ func rewriteObjectNode(node map[string]any, specs map[string]ParamSpec, pathPref
 }
 
 func rewritePropertyNode(prop map[string]any, spec ParamSpec, pathPrefix string) (map[string]any, map[string]*paramMapping, map[string]*paramMapping, error) {
-	if prop == nil {
-		return map[string]any{"description": spec.Description}, nil, nil, nil
+	if err := checkUnsupportedKeywords(prop, pathPrefix); err != nil {
+		return nil, nil, nil, err
 	}
 	out := cloneMap(prop)
 	if spec.Description != "" {
@@ -442,8 +584,8 @@ func rewritePropertyNode(prop map[string]any, spec ParamSpec, pathPrefix string)
 		delete(out, "description")
 	}
 
-	// Check nested object properties directly on this node.
-	if _, hasNested := prop["properties"].(map[string]any); hasNested {
+	// Direct nested object properties.
+	if _, hasNested := prop["properties"]; hasNested {
 		if len(spec.Props) == 0 {
 			return nil, nil, nil, fmt.Errorf("unmapped nested object at %q", strings.TrimSuffix(pathPrefix, "."))
 		}
@@ -454,9 +596,13 @@ func rewritePropertyNode(prop map[string]any, spec ParamSpec, pathPrefix string)
 		return rewritten, fwd, rev, nil
 	}
 
-	// Check array-of-objects (`items.properties`).
-	if items, ok := prop["items"].(map[string]any); ok {
-		if _, hasItemProps := items["properties"].(map[string]any); hasItemProps {
+	// Array items: verify recursively that no unmapped nested properties/keywords hide inside items.
+	if itemsVal, hasItems := prop["items"]; hasItems {
+		items, ok := itemsVal.(map[string]any)
+		if !ok || items == nil {
+			return nil, nil, nil, fmt.Errorf("%w: items must be a schema object at %q", errUnsupportedNode, strings.TrimSuffix(pathPrefix, "."))
+		}
+		if _, hasItemProps := items["properties"]; hasItemProps {
 			if len(spec.Props) == 0 {
 				return nil, nil, nil, fmt.Errorf("unmapped array item object at %q", strings.TrimSuffix(pathPrefix, "."))
 			}
@@ -467,9 +613,29 @@ func rewritePropertyNode(prop map[string]any, spec ParamSpec, pathPrefix string)
 			out["items"] = rewrittenItems
 			return out, fwd, rev, nil
 		}
+		// Reject nested arrays-of-objects (`items.items`) or unsupported item constructs.
+		if err := validateScalarItems(items, pathPrefix+"[]."); err != nil {
+			return nil, nil, nil, err
+		}
+		cleanItems := cloneMap(items)
+		delete(cleanItems, "description")
+		out["items"] = cleanItems
 	}
 
 	return out, nil, nil, nil
+}
+
+func validateScalarItems(items map[string]any, pathPrefix string) error {
+	if err := checkUnsupportedKeywords(items, pathPrefix); err != nil {
+		return err
+	}
+	if _, hasNestedItems := items["items"]; hasNestedItems {
+		return fmt.Errorf("%w nested array items at %q", errUnsupportedNode, strings.TrimSuffix(pathPrefix, "."))
+	}
+	if _, hasReq := items["required"]; hasReq {
+		return fmt.Errorf("%w required on scalar items at %q", errUnsupportedNode, strings.TrimSuffix(pathPrefix, "."))
+	}
+	return nil
 }
 
 func cloneMap(in map[string]any) map[string]any {
@@ -480,54 +646,78 @@ func cloneMap(in map[string]any) map[string]any {
 	return out
 }
 
-func translateArgs(raw json.RawMessage, mapping map[string]*paramMapping, forward bool) json.RawMessage {
+func translateArgs(raw json.RawMessage, mapping map[string]*paramMapping, forward bool) (json.RawMessage, error) {
 	if len(raw) == 0 || len(mapping) == 0 {
-		return raw
+		return raw, nil
 	}
 	var obj map[string]json.RawMessage
 	if json.Unmarshal(raw, &obj) != nil || obj == nil {
-		return raw
+		return raw, nil
 	}
-	out := translateObject(obj, mapping, forward)
+	out, err := translateObject(obj, mapping, forward)
+	if err != nil {
+		return nil, err
+	}
 	encoded, err := json.Marshal(out)
 	if err != nil {
-		return raw
+		return raw, nil
 	}
-	return encoded
+	return encoded, nil
 }
 
-func translateObject(obj map[string]json.RawMessage, mapping map[string]*paramMapping, forward bool) map[string]json.RawMessage {
+func translateObject(obj map[string]json.RawMessage, mapping map[string]*paramMapping, forward bool) (map[string]json.RawMessage, error) {
+	keys := make([]string, 0, len(obj))
+	for k := range obj {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
 	out := make(map[string]json.RawMessage, len(obj))
-	for k, v := range obj {
+	srcFor := make(map[string]string, len(obj))
+	for _, k := range keys {
+		v := obj[k]
 		pm, ok := mapping[k]
-		if !ok {
-			out[k] = v
-			continue
+		targetKey := k
+		var childMap map[string]*paramMapping
+		if ok {
+			if forward {
+				targetKey = pm.upstreamKey
+				childMap = pm.fwdProps
+			} else {
+				targetKey = pm.clientKey
+				childMap = pm.revProps
+			}
 		}
-		targetKey := pm.clientKey
-		childMap := pm.revProps
-		if forward {
-			targetKey = pm.upstreamKey
-			childMap = pm.fwdProps
+		if prev, exists := srcFor[targetKey]; exists {
+			return nil, fmt.Errorf("%w: both %q and %q map to %q", errKeyConflict, prev, k, targetKey)
 		}
-		out[targetKey] = translateValue(v, childMap, forward)
+		srcFor[targetKey] = k
+		val, err := translateValue(v, childMap, forward)
+		if err != nil {
+			return nil, err
+		}
+		out[targetKey] = val
 	}
-	return out
+	return out, nil
 }
 
-func translateValue(raw json.RawMessage, childMap map[string]*paramMapping, forward bool) json.RawMessage {
+func translateValue(raw json.RawMessage, childMap map[string]*paramMapping, forward bool) (json.RawMessage, error) {
 	if len(childMap) == 0 || len(raw) == 0 {
-		return raw
+		return raw, nil
 	}
 	trimmed := strings.TrimSpace(string(raw))
 	if strings.HasPrefix(trimmed, "{") {
 		var obj map[string]json.RawMessage
 		if json.Unmarshal(raw, &obj) == nil && obj != nil {
-			if encoded, err := json.Marshal(translateObject(obj, childMap, forward)); err == nil {
-				return encoded
+			translated, err := translateObject(obj, childMap, forward)
+			if err != nil {
+				return nil, err
+			}
+			if encoded, err := json.Marshal(translated); err == nil {
+				return encoded, nil
 			}
 		}
-		return raw
+		return raw, nil
 	}
 	if strings.HasPrefix(trimmed, "[") {
 		var arr []json.RawMessage
@@ -536,7 +726,11 @@ func translateValue(raw json.RawMessage, childMap map[string]*paramMapping, forw
 			for i, elem := range arr {
 				var obj map[string]json.RawMessage
 				if json.Unmarshal(elem, &obj) == nil && obj != nil {
-					if encoded, err := json.Marshal(translateObject(obj, childMap, forward)); err == nil {
+					translated, err := translateObject(obj, childMap, forward)
+					if err != nil {
+						return nil, err
+					}
+					if encoded, err := json.Marshal(translated); err == nil {
 						arr[i] = encoded
 						changed = true
 					}
@@ -544,24 +738,68 @@ func translateValue(raw json.RawMessage, childMap map[string]*paramMapping, forw
 			}
 			if changed {
 				if encoded, err := json.Marshal(arr); err == nil {
-					return encoded
+					return encoded, nil
 				}
 			}
 		}
 	}
-	return raw
+	return raw, nil
 }
 
+// planFingerprint builds a canonical, order-independent digest of the effective
+// wrapper contract (upstream names, wrapper descriptions, and recursive
+// parameter mappings) so reordering tools[] keeps the same session key while
+// editing any wrapper description or parameter mapping invalidates stale sessions.
 func planFingerprint(p *Plan) string {
+	order := make([]int, len(p.Statuses))
+	for i := range p.Statuses {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int {
+		return strings.Compare(p.Statuses[a].ClientName, p.Statuses[b].ClientName)
+	})
+
 	var b strings.Builder
-	for _, s := range p.Statuses {
-		b.WriteString(s.ClientName)
-		b.WriteByte('=')
-		b.WriteString(s.UpstreamName)
-		b.WriteByte(':')
-		b.WriteString(s.RuleID)
-		b.WriteByte(';')
+	for _, i := range order {
+		s := p.Statuses[i]
+		writeLP(&b, s.ClientName)
+		writeLP(&b, s.UpstreamName)
+		writeLP(&b, s.RuleID)
+		writeLP(&b, s.Status)
+		if s.Status == "wrapped" {
+			writeLP(&b, p.Upstream[i].Description)
+			if m := p.toUpstream[s.ClientName]; m != nil {
+				writeParamMapFP(&b, m.fwdParams)
+			}
+		}
 	}
 	sum := sha256.Sum256([]byte(b.String()))
 	return hex.EncodeToString(sum[:16])
+}
+
+func writeParamMapFP(b *strings.Builder, m map[string]*paramMapping) {
+	if len(m) == 0 {
+		writeLP(b, "")
+		return
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	b.WriteByte('{')
+	for _, k := range keys {
+		pm := m[k]
+		writeLP(b, pm.clientKey)
+		writeLP(b, pm.upstreamKey)
+		writeParamMapFP(b, pm.fwdProps)
+	}
+	b.WriteByte('}')
+}
+
+func writeLP(b *strings.Builder, s string) {
+	b.WriteString(strconv.Itoa(len(s)))
+	b.WriteByte(':')
+	b.WriteString(s)
+	b.WriteByte(';')
 }

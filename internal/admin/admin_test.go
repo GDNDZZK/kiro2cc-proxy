@@ -2442,12 +2442,45 @@ func TestToolWrapSettingsAndPreviewAPI(t *testing.T) {
 		t.Fatalf("preview drifted = %d %s, want refused=true", prBad.status, prBad.raw)
 	}
 
-	// 4. Preview rejects malformed wrapper table with 400.
+	// 4. Preview rejects malformed wrapper table with 400 AND does not mutate live settings (H1).
 	prInvalid := c.do("POST", "/admin/api/tools/preview", map[string]any{
-		"tool_wrappers": []any{map[string]any{"id": ""}},
+		"tool_wrappers": []any{map[string]any{"id": "", "params": map[string]any{"path": map[string]any{"name": "unsaved"}}}},
 		"tools":         []any{piRead},
 	}, nil)
 	if prInvalid.status != http.StatusBadRequest {
 		t.Fatalf("preview invalid wrapper = %d %s, want 400", prInvalid.status, prInvalid.raw)
+	}
+	if cur := e.ctl.Settings(); len(cur.ToolWrappers) == 0 || cur.ToolWrappers[0].ID != "pi/read" || cur.ToolWrappers[0].Params["path"].Name != "target" {
+		t.Fatalf("rejected preview mutated live settings: %+v", cur.ToolWrappers[0])
+	}
+
+	// 5. PUT with incomplete signature row does not inherit Amp's clauses (M1).
+	base := maps.Clone(r.body)
+	delete(base, "defaults")
+	badSigPut := maps.Clone(base)
+	badSigPut["tool_signatures"] = []any{map[string]any{"name": "Mine"}}
+	if rr := c.do("PUT", "/admin/api/settings", badSigPut, nil); rr.status != http.StatusBadRequest {
+		t.Fatalf("PUT signature with no matchers = %d %s, want 400 (must not inherit Amp clauses)", rr.status, rr.raw)
+	}
+
+	// 6. Explicit null rejected consistently on both PUT and preview (M2).
+	nullPut := maps.Clone(base)
+	nullPut["tool_signatures"] = nil
+	if rr := c.do("PUT", "/admin/api/settings", nullPut, nil); rr.status != http.StatusBadRequest {
+		t.Fatalf("PUT null tool_signatures = %d %s, want 400", rr.status, rr.raw)
+	}
+	if rr := c.do("POST", "/admin/api/tools/preview", map[string]any{"tool_signatures": nil, "tools": []any{piRead}}, nil); rr.status != http.StatusBadRequest {
+		t.Fatalf("preview null tool_signatures = %d %s, want 400", rr.status, rr.raw)
+	}
+
+	// 7. Preview accepts OpenAI Chat Completions wire format and payloads > 64 KiB (M8 + L4).
+	chatWire := map[string]any{"type": "function", "function": piRead}
+	prChat := c.do("POST", "/admin/api/tools/preview", map[string]any{
+		"tool_wrappers":   r.body["tool_wrappers"],
+		"tool_signatures": r.body["tool_signatures"],
+		"tools":           []any{chatWire, map[string]any{"name": "big_custom", "description": strings.Repeat("x", 30000)}},
+	}, nil)
+	if prChat.status != http.StatusOK || prChat.body["refused"] != false {
+		t.Fatalf("large Chat Completions preview = %d %s", prChat.status, prChat.raw)
 	}
 }

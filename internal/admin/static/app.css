@@ -195,3 +195,6 @@ svg.reset-chart .hover-dot { fill: var(--accent); stroke: var(--card); stroke-wi
 .diff-del { background: rgba(185, 28, 28, .16); color: var(--bad); }
 .diff-hunk { color: var(--accent); background: rgba(37, 99, 235, .08); padding: 2px 8px; }
 .diff-empty { color: var(--muted); padding: 12px; white-space: normal; }
+.sub.ok { color: var(--ok); }
+.sub.warn { color: var(--warn); }
+.sub.bad { color: var(--bad); }
