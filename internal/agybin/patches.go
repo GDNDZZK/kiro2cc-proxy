@@ -39,9 +39,12 @@ const (
 	morestackPrologueScanWindow = 24
 	recoveryEpilogueWindow      = 16
 	recoveryNoticeBranches      = 2
+	offloadWriteGuardScanWindow = 48
+	offloadNotesScanWindow      = 96
 	maxStepLoadSlotBytes        = 32
 	zeroReturnPatchSize         = 7 // xor eax, eax (2) + jmp rel32 (5)
 	callRel32Size               = 5
+	cmpRR64Size                 = 3
 )
 
 // Trailing package-qualified Go symbol names resolved uniquely via pclntab.
@@ -79,6 +82,18 @@ const (
 	fnMessagesClientSend              = "messages.(*Client).Send"
 	fnJSONHookIsFailClosed            = "jsonhook.(*Caller).IsFailClosed"
 	fnJSONHookCallHook                = "jsonhook.(*Caller).CallHook"
+	fnProviderOffloadMedia            = "tools.(*providerToolWrapper).offloadMedia"
+	fnProviderExecuteNotes            = "tools.(*providerToolWrapper).Execute.func3"
+	fnGetMediaExtension               = "artifacts.GetMediaExtension"
+	fnMaybeMakeFile                   = "fs.MaybeMakeFile"
+	fnFSPathWriteFile                 = "fs.Path.WriteFile"
+	fnFSPathUri                       = "fs.Path.Uri"
+	fnValidateInlineMedia             = "media.ValidateInlineMedia"
+	fnStringsJoin                     = "strings.Join"
+	fnSaveUserMediaArtifacts          = "artifacts.SaveMediaAsUserMediaArtifacts"
+	fnGetUserMediaArtifactsDir        = "artifacts.GetUserMediaArtifactsDirectoryPath"
+	fnCompressMedia                   = "media.CompressMedia"
+	fnSaveMediaToFile                 = "artifacts.saveMediaToFile"
 )
 
 // x86-64 integer register numbers used by structural matchers and ABI checks.
@@ -333,6 +348,50 @@ var patches = []patch{
 		sites: []site{
 			{function: fnJSONHookIsFailClosed, locate: locateReturnTrue},
 			{function: fnJSONHookCallHook, locate: locateCallHookPreToolFailClosed},
+		},
+	},
+	{
+		// Keep MCP tool result media inline instead of offloading to
+		// .system_generated/steps/<N>/media_* and dropping payloads larger
+		// than McpToolConfig.MaxOutputBytes (10 KiB default).
+		//
+		// Three sites work together along existing Go CFG edges:
+		//   1. providerToolWrapper.offloadMedia (skip disk write): turn the
+		//      `len(m.Uri) != 0` JNE into JMP so media is never written to
+		//      disk and m.Uri stays empty (no host paths in downstream notes).
+		//   2. providerToolWrapper.offloadMedia (skip 10 KiB gate): NOP the
+		//      `maxMediaBytes > 0` JG so every item takes the compiler's own
+		//      `maxMediaBytes <= 0` fallthrough into ValidateInlineMedia and
+		//      modelMedia (still subject to mediaresolve's 24 MiB wire budget).
+		//   3. providerToolWrapper.Execute.func3 (skip offload notes): turn
+		//      the `len(res.notes) == 0` JE into JMP so `[Resource offloaded
+		//      to ...]` lines are never appended to tool text/JSON output.
+		//
+		// Future agy migration note:
+		//   - Execute.func3 is a closure name; if upstream renumbers closures,
+		//     locate the unique caller of (*providerToolWrapper).offloadMedia.
+		name: "mcp-inline-media",
+		sites: []site{
+			{function: fnProviderOffloadMedia, locate: locateOffloadMediaSkipWrite},
+			{function: fnProviderOffloadMedia, locate: locateOffloadMediaSizeGate},
+			{function: fnProviderExecuteNotes, locate: locateOffloadMediaSkipNotes},
+		},
+	},
+	{
+		// Keep user-uploaded ACP media inline instead of saving files under
+		// brain/<id>/.user_uploaded/ and stamping m.Uri with the host path.
+		// With m.Uri populated, 13+ downstream callers (serializeUserInput's
+		// <ADDITIONAL_METADATA>, media.Describe on model-omitted MIME types,
+		// etc.) expose the relay's data directory and account UUID to upstream.
+		//
+		// artifacts.SaveMediaAsUserMediaArtifacts is a void helper with a
+		// single caller (local.(*Backend).SendUserCascadeMessage); returning
+		// immediately preserves InlineData for mediaresolve (which still
+		// compresses large images and enforces the 24 MiB wire budget) and
+		// SQLite trajectory persistence across worker restarts.
+		name: "no-user-media-offload",
+		sites: []site{
+			{function: fnSaveUserMediaArtifacts, locate: locateUserMediaOffload},
 		},
 	},
 }
@@ -984,4 +1043,297 @@ func matchCallHookPreToolFailClosed(body []byte) []func() error {
 		})
 	}
 	return hits
+}
+
+func locateOffloadMediaSkipWrite(im *image, fn function) ([]func() error, error) {
+	extCalls, err := im.callsTo(fn, fnGetMediaExtension)
+	if err != nil {
+		return nil, err
+	}
+	makeCalls, err := im.callsTo(fn, fnMaybeMakeFile)
+	if err != nil {
+		return nil, err
+	}
+	writeCalls, err := im.callsTo(fn, fnFSPathWriteFile)
+	if err != nil {
+		return nil, err
+	}
+	uriCalls, err := im.callsTo(fn, fnFSPathUri)
+	if err != nil {
+		return nil, err
+	}
+	validateCalls, err := im.callsTo(fn, fnValidateInlineMedia)
+	if err != nil {
+		return nil, err
+	}
+	return matchOffloadMediaSkipWrite(fn.body, extCalls, makeCalls, writeCalls, uriCalls, validateCalls), nil
+}
+
+// matchOffloadMediaSkipWrite locates the `test len(m.Uri), len(m.Uri); jne merge`
+// guard before writing media_<i><ext> to disk and turns the JNE into an
+// unconditional JMP to the same merge point.
+func matchOffloadMediaSkipWrite(body []byte, extCalls, makeCalls, writeCalls, uriCalls, validateCalls []int) []func() error {
+	singleAnchors := len(extCalls) == 1 && len(makeCalls) == 1 &&
+		len(writeCalls) == 1 && len(uriCalls) == 1 && len(validateCalls) == 1
+	if !singleAnchors {
+		return nil
+	}
+	extAt, uriAt, validateAt := extCalls[0], uriCalls[0], validateCalls[0]
+	lo := max(0, extAt-offloadWriteGuardScanWindow)
+
+	var hits []func() error
+	for at := lo; at < extAt; at++ {
+		_, testSize, ok := decodeTestRR64(body, at)
+		if !ok {
+			continue
+		}
+		jne, ok := decodeJcc(body, at+testSize, ccNE)
+		if !ok {
+			continue
+		}
+		fallStart := jne.at + jne.size
+		validSpan := fallStart <= extAt && jne.target >= uriAt+callRel32Size &&
+			jne.target <= validateAt && jne.target < len(body)
+		if !validSpan {
+			continue
+		}
+		skipsDiskWrite := hasCallInRange(extCalls, fallStart, jne.target) &&
+			hasCallInRange(makeCalls, fallStart, jne.target) &&
+			hasCallInRange(writeCalls, fallStart, jne.target) &&
+			hasCallInRange(uriCalls, fallStart, jne.target)
+		if !skipsDiskWrite {
+			continue
+		}
+		b := jne
+		hits = append(hits, func() error {
+			return rewriteJccToJmp(body, b)
+		})
+	}
+	return hits
+}
+
+func locateOffloadMediaSizeGate(im *image, fn function) ([]func() error, error) {
+	uriCalls, err := im.callsTo(fn, fnFSPathUri)
+	if err != nil {
+		return nil, err
+	}
+	validateCalls, err := im.callsTo(fn, fnValidateInlineMedia)
+	if err != nil {
+		return nil, err
+	}
+	return matchOffloadMediaSizeGate(fn.body, uriCalls, validateCalls), nil
+}
+
+// matchOffloadMediaSizeGate locates the `if w.maxMediaBytes > 0` diamond before
+// media.ValidateInlineMedia:
+//
+//	test maxReg, maxReg
+//	jg   checkSize
+//	...; jmp validateEntry          ; maxMediaBytes <= 0 path
+//
+// checkSize:
+//
+//	...; cmp lenReg, maxReg; jg skipModel
+//
+// validateEntry:
+//
+//	...; call media.ValidateInlineMedia
+//
+// NOPing the first JG sends every media item through the compiler's own
+// unlimited fallthrough path into ValidateInlineMedia and modelMedia.
+func matchOffloadMediaSizeGate(body []byte, uriCalls, validateCalls []int) []func() error {
+	if len(uriCalls) != 1 || len(validateCalls) != 1 {
+		return nil
+	}
+	lo, validateAt := uriCalls[0]+callRel32Size, validateCalls[0]
+	if lo >= validateAt || validateAt >= len(body) {
+		return nil
+	}
+
+	var hits []func() error
+	for at := lo; at < validateAt; at++ {
+		maxReg, testSize, ok := decodeTestRR64(body, at)
+		if !ok {
+			continue
+		}
+		jg, ok := decodeJcc(body, at+testSize, ccG)
+		if !ok {
+			continue
+		}
+		fallStart, checkStart := jg.at+jg.size, jg.target
+		if checkStart <= fallStart || checkStart >= validateAt {
+			continue
+		}
+		if !matchesSizeGateDiamond(body, fallStart, checkStart, validateAt, maxReg) {
+			continue
+		}
+		b := jg
+		hits = append(hits, func() error {
+			nopFill(body[b.at : b.at+b.size])
+			return nil
+		})
+	}
+	return hits
+}
+
+func matchesSizeGateDiamond(body []byte, fallStart, checkStart, validateAt int, maxReg uint8) bool {
+	for _, jmpSize := range []int{2, 5} {
+		jmpAt := checkStart - jmpSize
+		if jmpAt < fallStart {
+			continue
+		}
+		j, ok := decodeJmp(body, jmpAt)
+		if !ok || j.size != jmpSize {
+			continue
+		}
+		validateEntry := j.target
+		if validateEntry <= checkStart || validateEntry > validateAt {
+			continue
+		}
+		if endsWithSizeGateCompare(body, checkStart, validateEntry, maxReg, validateAt) {
+			return true
+		}
+	}
+	return false
+}
+
+func endsWithSizeGateCompare(body []byte, checkStart, validateEntry int, maxReg uint8, validateAt int) bool {
+	for _, jccSize := range []int{2, 6} {
+		cmpAt := validateEntry - jccSize - cmpRR64Size
+		if cmpAt < checkStart {
+			continue
+		}
+		left, right, size, ok := decodeCmpRR64(body, cmpAt)
+		if !ok || size != cmpRR64Size || left == right {
+			continue
+		}
+		jccAt := cmpAt + size
+		if right == maxReg {
+			if jg, ok := decodeJcc(body, jccAt, ccG); ok && jg.size == jccSize && jg.target > validateAt && jg.target < len(body) {
+				return true
+			}
+		}
+		if left == maxReg {
+			if jl, ok := decodeJcc(body, jccAt, ccL); ok && jl.size == jccSize && jl.target > validateAt && jl.target < len(body) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func locateOffloadMediaSkipNotes(im *image, fn function) ([]func() error, error) {
+	offloadCalls, err := im.callsTo(fn, fnProviderOffloadMedia)
+	if err != nil {
+		return nil, err
+	}
+	joinCalls, err := im.callsTo(fn, fnStringsJoin)
+	if err != nil {
+		return nil, err
+	}
+	concatCalls, err := im.callsTo(fn, fnRuntimeConcatstring2)
+	if err != nil {
+		return nil, err
+	}
+	return matchOffloadMediaSkipNotes(fn.body, offloadCalls, joinCalls, concatCalls), nil
+}
+
+// matchOffloadMediaSkipNotes locates the `len(res.notes) == 0` guard after
+// offloadMedia whose fallthrough joins and concatenates offload notes onto the
+// tool output, and turns the JE into an unconditional JMP.
+func matchOffloadMediaSkipNotes(body []byte, offloadCalls, joinCalls, concatCalls []int) []func() error {
+	if len(offloadCalls) != 1 || len(joinCalls) == 0 || len(concatCalls) == 0 {
+		return nil
+	}
+	scanStart := offloadCalls[0] + callRel32Size
+	scanEnd := min(len(body), scanStart+offloadNotesScanWindow)
+
+	var hits []func() error
+	for at := scanStart; at < scanEnd; at++ {
+		checkSize, ok := decodeZeroCheck64(body, at)
+		if !ok {
+			continue
+		}
+		je, ok := decodeJcc(body, at+checkSize, ccE)
+		if !ok {
+			continue
+		}
+		fallStart := je.at + je.size
+		if je.target <= fallStart || je.target >= len(body) {
+			continue
+		}
+		skipsNotesAppend := hasCallInRange(joinCalls, fallStart, je.target) &&
+			hasCallInRange(concatCalls, fallStart, je.target)
+		if !skipsNotesAppend {
+			continue
+		}
+		b := je
+		hits = append(hits, func() error {
+			return rewriteJccToJmp(body, b)
+		})
+	}
+	return hits
+}
+
+func decodeZeroCheck64(body []byte, at int) (size int, ok bool) {
+	if imm, size, ok := decodeCmpMem64Imm8(body, at); ok && imm == 0 {
+		return size, true
+	}
+	if _, size, ok := decodeTestRR64(body, at); ok {
+		return size, true
+	}
+	return 0, false
+}
+
+func locateUserMediaOffload(im *image, fn function) ([]func() error, error) {
+	dirCalls, err := im.callsTo(fn, fnGetUserMediaArtifactsDir)
+	if err != nil {
+		return nil, err
+	}
+	compressCalls, err := im.callsTo(fn, fnCompressMedia)
+	if err != nil {
+		return nil, err
+	}
+	saveCalls, err := im.callsTo(fn, fnSaveMediaToFile)
+	if err != nil {
+		return nil, err
+	}
+	return matchUserMediaOffload(fn.body, dirCalls, compressCalls, saveCalls), nil
+}
+
+// matchUserMediaOffload verifies SaveMediaAsUserMediaArtifacts's internal call
+// chain and void return contract (empty-slice guard jumping directly to an
+// epilogue without setting return registers) before patching entry to RET.
+func matchUserMediaOffload(body []byte, dirCalls, compressCalls, saveCalls []int) []func() error {
+	if len(body) < 1 || len(dirCalls) != 1 || len(compressCalls) != 1 || len(saveCalls) != 1 {
+		return nil
+	}
+	dirAt, compressAt, saveAt := dirCalls[0], compressCalls[0], saveCalls[0]
+	if dirAt <= 0 || dirAt >= compressAt || compressAt >= saveAt || saveAt+callRel32Size > len(body) {
+		return nil
+	}
+
+	earlyVoidReturns := 0
+	for at := 0; at < dirAt; at++ {
+		_, testSize, ok := decodeTestRR64(body, at)
+		if !ok {
+			continue
+		}
+		je, ok := decodeJcc(body, at+testSize, ccE)
+		if !ok || je.target <= je.at+je.size || je.target >= len(body) {
+			continue
+		}
+		target := skipAlignNOPs(body, je.target)
+		if epilogue, ok := findEpilogue(body, target, recoveryEpilogueWindow); ok && epilogue == target {
+			earlyVoidReturns++
+		}
+	}
+	if earlyVoidReturns != 1 {
+		return nil
+	}
+
+	return []func() error{func() error {
+		body[0] = opRet
+		return nil
+	}}
 }

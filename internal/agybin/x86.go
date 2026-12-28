@@ -21,6 +21,8 @@ const (
 	opSetcc     = 0x90 // after 0x0f, + cc
 	opCmovcc    = 0x40 // after 0x0f, + cc
 	opMovImm32  = 0xb8 // + (reg & 7)
+	opCmpRMR    = 0x39
+	opCmpRRM    = 0x3b
 	opCmpEAXImm = 0x3d
 	opAluImm32  = 0x81
 	opAluImm8   = 0x83
@@ -43,6 +45,8 @@ const (
 	modrmDisp8Mask = 0x40
 	modrmDisp32    = 0x80
 	modrmSIB       = 0x04
+	modrmRIPRel    = 0x05
+	sibNoBase      = 0x05
 	sibRSP         = 0x24
 	modrmCmpBase   = 0xf8 // mod=3, reg=/7 (CMP)
 	modrmCmpReg    = 0x38 // reg=/7 (CMP) in ModRM byte
@@ -58,6 +62,7 @@ const (
 	ccBE uint8 = 0x6 // below or equal (unsigned <=)
 	ccL  uint8 = 0xc // less (signed <)
 	ccLE uint8 = 0xe // less or equal (signed <=)
+	ccG  uint8 = 0xf // greater (signed >)
 )
 
 // branch is a decoded relative jump (Jcc or JMP) within a function body.
@@ -243,6 +248,65 @@ func decodeCmpStack32Imm8(body []byte, at int) (imm int8, size int, ok bool) {
 		return 0, 0, false
 	}
 	size = 3 + dispSize + 1
+	if at+size > len(body) {
+		return 0, 0, false
+	}
+	return int8(body[at+size-1]), size, true
+}
+
+// decodeCmpRR64 matches CMP left, right between two 64-bit registers
+// (REX.W [REX.R|REX.B] 39/3b ModRM), returning operands in Intel order
+// (flags reflect left - right).
+func decodeCmpRR64(body []byte, at int) (left, right uint8, size int, ok bool) {
+	if at+3 > len(body) {
+		return 0, 0, 0, false
+	}
+	rex, op, modrm := body[at], body[at+1], body[at+2]
+	validRex := rex == rexW || rex == rexWB || rex == rexWR || rex == rexWRB
+	if !validRex || modrm < modrmRegMask {
+		return 0, 0, 0, false
+	}
+	reg := ((rex & 4) << 1) | ((modrm >> 3) & 7)
+	rm := ((rex & 1) << 3) | (modrm & 7)
+	switch op {
+	case opCmpRMR:
+		return rm, reg, 3, true
+	case opCmpRRM:
+		return reg, rm, 3, true
+	default:
+		return 0, 0, 0, false
+	}
+}
+
+// decodeCmpMem64Imm8 matches CMP qword ptr [r64+disp], imm8 (48/49 83 ModRM [SIB] [disp] imm8),
+// excluding register-only and RIP-relative encodings.
+func decodeCmpMem64Imm8(body []byte, at int) (imm int8, size int, ok bool) {
+	if at+4 > len(body) {
+		return 0, 0, false
+	}
+	rex, op, modrm := body[at], body[at+1], body[at+2]
+	if (rex != rexW && rex != rexWB) || op != opAluImm8 || modrm&0x38 != modrmCmpReg {
+		return 0, 0, false
+	}
+	mod, rm := modrm&modrmRegMask, modrm&7
+	if mod == modrmRegMask || (mod == 0 && rm == modrmRIPRel) {
+		return 0, 0, false
+	}
+	sibSize, dispSize := 0, 0
+	if rm == modrmSIB {
+		sibSize = 1
+		if mod == 0 && body[at+3]&7 == sibNoBase {
+			dispSize = 4
+		}
+	}
+	switch mod {
+	case 0:
+	case modrmDisp8Mask:
+		dispSize = 1
+	case modrmDisp32:
+		dispSize = 4
+	}
+	size = 3 + sibSize + dispSize + 1
 	if at+size > len(body) {
 		return 0, 0, false
 	}

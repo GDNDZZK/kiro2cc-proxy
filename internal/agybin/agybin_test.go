@@ -473,6 +473,285 @@ func TestMatchCallHookPreToolFailClosed(t *testing.T) {
 	})
 }
 
+func TestDecodeCmpRR64(t *testing.T) {
+	cases := []struct {
+		name      string
+		hex       string
+		wantLeft  uint8
+		wantRight uint8
+		wantOK    bool
+	}{
+		{name: "cmp_r13_r10_39", hex: "4d 39 d5", wantLeft: 13, wantRight: 10, wantOK: true},
+		{name: "cmp_rax_rbx_39", hex: "48 39 d8", wantLeft: 0, wantRight: 3, wantOK: true},
+		{name: "cmp_r10_r13_3b", hex: "4d 3b d5", wantLeft: 10, wantRight: 13, wantOK: true},
+		{name: "cmp_r8_rcx_3b", hex: "4c 3b c1", wantLeft: 8, wantRight: 1, wantOK: true},
+		{name: "reject_memory_modrm", hex: "48 39 58 08", wantOK: false},
+		{name: "reject_32bit_rex", hex: "45 39 d5", wantOK: false},
+		{name: "reject_wrong_op", hex: "4d 85 d5", wantOK: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			left, right, size, ok := decodeCmpRR64(hexBytes(t, tc.hex), 0)
+			if ok != tc.wantOK {
+				t.Fatalf("ok = %v, want %v", ok, tc.wantOK)
+			}
+			if !ok {
+				return
+			}
+			if left != tc.wantLeft || right != tc.wantRight || size != cmpRR64Size {
+				t.Fatalf("got (%d, %d, %d), want (%d, %d, %d)", left, right, size, tc.wantLeft, tc.wantRight, cmpRR64Size)
+			}
+		})
+	}
+}
+
+func TestDecodeCmpMem64Imm8(t *testing.T) {
+	cases := []struct {
+		name     string
+		hex      string
+		wantImm  int8
+		wantSize int
+		wantOK   bool
+	}{
+		{name: "disp8_rax_zero", hex: "48 83 78 38 00", wantImm: 0, wantSize: 5, wantOK: true},
+		{name: "disp0_r8_zero", hex: "49 83 38 00", wantImm: 0, wantSize: 4, wantOK: true},
+		{name: "sib_rsp_disp8", hex: "48 83 7c 24 38 01", wantImm: 1, wantSize: 6, wantOK: true},
+		{name: "disp32_rbx", hex: "48 83 bb 80 00 00 00 00", wantImm: 0, wantSize: 8, wantOK: true},
+		{name: "sib_mod0_disp32", hex: "48 83 3c 25 10 00 00 00 00", wantImm: 0, wantSize: 9, wantOK: true},
+		{name: "reject_rip_relative", hex: "48 83 3d 00 00 00 00 00", wantOK: false},
+		{name: "reject_register_only", hex: "48 83 f8 00", wantOK: false},
+		{name: "reject_non_cmp_alu", hex: "48 83 40 38 00", wantOK: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			imm, size, ok := decodeCmpMem64Imm8(hexBytes(t, tc.hex), 0)
+			if ok != tc.wantOK {
+				t.Fatalf("ok = %v, want %v", ok, tc.wantOK)
+			}
+			if !ok {
+				return
+			}
+			if imm != tc.wantImm || size != tc.wantSize {
+				t.Fatalf("got (%d, %d), want (%d, %d)", imm, size, tc.wantImm, tc.wantSize)
+			}
+		})
+	}
+}
+
+func TestMatchOffloadMediaSkipWrite(t *testing.T) {
+	// Exact shape from agy 1.5.32 providerToolWrapper.offloadMedia:
+	//   test r10,r10; jne merge; mov rax,[r9+8]; mov rbx,[r9+16];
+	//   call GetMediaExtension; call MaybeMakeFile; call WriteFile; call Uri;
+	//   merge: nop; call ValidateInlineMedia.
+	body := hexBytes(t,
+		"4d 85 d2 "+ // 0x00: test r10, r10
+			"0f 85 1c 00 00 00 "+ // 0x03: jne -> 0x25 (merge)
+			"49 8b 41 08 "+ // 0x09: mov rax, [r9+0x8]
+			"49 8b 59 10 "+ // 0x0d: mov rbx, [r9+0x10]
+			"e8 00 00 00 00 "+ // 0x11: call GetMediaExtension
+			"e8 00 00 00 00 "+ // 0x16: call MaybeMakeFile
+			"e8 00 00 00 00 "+ // 0x1b: call WriteFile
+			"e8 00 00 00 00 "+ // 0x20: call Uri
+			"90 "+ // 0x25: merge
+			"e8 00 00 00 00", // 0x26: call ValidateInlineMedia
+	)
+	orig := slices.Clone(body)
+	hits := matchOffloadMediaSkipWrite(body, []int{0x11}, []int{0x16}, []int{0x1b}, []int{0x20}, []int{0x26})
+	if len(hits) != 1 {
+		t.Fatalf("got %d matches, want 1", len(hits))
+	}
+	if err := hits[0](); err != nil {
+		t.Fatalf("rewrite error: %v", err)
+	}
+	if body[0x03] != opJmpRel32 || body[0x08] != opNOP {
+		t.Fatalf("rewritten jne = % x, want e9 ... 90", body[0x03:0x09])
+	}
+	if rel := int32(binary.LittleEndian.Uint32(body[0x04:0x08])); 0x03+5+int(rel) != 0x25 {
+		t.Fatalf("jmp target = %#x, want 0x25", 0x03+5+int(rel))
+	}
+
+	// Reject when Uri call lies outside the skipped span.
+	if bad := matchOffloadMediaSkipWrite(orig, []int{0x11}, []int{0x16}, []int{0x1b}, []int{0x25}, []int{0x26}); len(bad) != 0 {
+		t.Fatalf("got %d matches when Uri call not skipped, want 0", len(bad))
+	}
+	// Reject when ValidateInlineMedia would be skipped.
+	if bad := matchOffloadMediaSkipWrite(orig, []int{0x11}, []int{0x16}, []int{0x1b}, []int{0x20}, []int{0x24}); len(bad) != 0 {
+		t.Fatalf("got %d matches when ValidateInlineMedia skipped, want 0", len(bad))
+	}
+}
+
+func TestMatchOffloadMediaSizeGate(t *testing.T) {
+	// Exact diamond from agy 1.5.32 providerToolWrapper.offloadMedia:
+	//   call Uri; test r10,r10; jg checkSize; nop; jmp validateEntry;
+	//   checkSize: nop; cmp r13,r10; jg skipModel;
+	//   validateEntry: call ValidateInlineMedia; skipModel: nop.
+	body := hexBytes(t,
+		"e8 00 00 00 00 "+ // 0x00: call Uri
+			"4d 85 d2 "+ // 0x05: test r10, r10
+			"7f 03 "+ // 0x08: jg -> 0x0d (checkSize)
+			"90 "+ // 0x0a: unlimited setup
+			"eb 0a "+ // 0x0b: jmp -> 0x17 (validateEntry)
+			"90 "+ // 0x0d: checkSize
+			"4d 39 d5 "+ // 0x0e: cmp r13, r10
+			"0f 8f 05 00 00 00 "+ // 0x11: jg -> 0x1c (skipModel)
+			"e8 00 00 00 00 "+ // 0x17: call ValidateInlineMedia
+			"90", // 0x1c: skipModel
+	)
+	orig := slices.Clone(body)
+	hits := matchOffloadMediaSizeGate(body, []int{0x00}, []int{0x17})
+	if len(hits) != 1 {
+		t.Fatalf("got %d matches, want 1", len(hits))
+	}
+	if err := hits[0](); err != nil {
+		t.Fatalf("rewrite error: %v", err)
+	}
+	if body[0x08] != opNOP || body[0x09] != opNOP {
+		t.Fatalf("rewritten jg = % x, want 90 90", body[0x08:0x0a])
+	}
+
+	t.Run("matches_reversed_cmp_and_jl", func(t *testing.T) {
+		rev := slices.Clone(orig)
+		// Replace `cmp r13, r10; jg` with `cmp r10, r13 (4d 3b d5); jl (0f 8c)`.
+		rev[0x0f] = opCmpRRM
+		rev[0x12] = opJccRel32 + ccL
+		if got := matchOffloadMediaSizeGate(rev, []int{0x00}, []int{0x17}); len(got) != 1 {
+			t.Fatalf("got %d matches for reversed cmp/jl, want 1", len(got))
+		}
+	})
+
+	t.Run("rejects_mismatched_max_register", func(t *testing.T) {
+		bad := slices.Clone(orig)
+		// Change `cmp r13, r10` (4d 39 d5) to `cmp r13, r11` (4d 39 dd).
+		bad[0x10] = 0xdd
+		if got := matchOffloadMediaSizeGate(bad, []int{0x00}, []int{0x17}); len(got) != 0 {
+			t.Fatalf("got %d matches for wrong register, want 0", len(got))
+		}
+	})
+
+	t.Run("rejects_skip_not_past_validate", func(t *testing.T) {
+		bad := slices.Clone(orig)
+		// Change `jg +5` (0x1c) to `jg +0` (0x17, not past ValidateInlineMedia).
+		bad[0x13] = 0x00
+		if got := matchOffloadMediaSizeGate(bad, []int{0x00}, []int{0x17}); len(got) != 0 {
+			t.Fatalf("got %d matches when jg does not skip ValidateInlineMedia, want 0", len(got))
+		}
+	})
+}
+
+func TestMatchOffloadMediaSkipNotes(t *testing.T) {
+	// Exact shape from agy 1.5.32 providerToolWrapper.Execute.func3:
+	//   call offloadMedia; nop; cmp [rax+0x38], 0; je merge;
+	//   call strings.Join; call concatstring2; merge: nop.
+	body := hexBytes(t,
+		"e8 00 00 00 00 "+ // 0x00: call offloadMedia
+			"90 "+ // 0x05: setup
+			"48 83 78 38 00 "+ // 0x06: cmp qword ptr [rax+0x38], 0
+			"0f 84 0a 00 00 00 "+ // 0x0b: je -> 0x1b (merge)
+			"e8 00 00 00 00 "+ // 0x11: call strings.Join
+			"e8 00 00 00 00 "+ // 0x16: call concatstring2
+			"90", // 0x1b: merge
+	)
+	orig := slices.Clone(body)
+	hits := matchOffloadMediaSkipNotes(body, []int{0x00}, []int{0x11}, []int{0x16})
+	if len(hits) != 1 {
+		t.Fatalf("got %d matches, want 1", len(hits))
+	}
+	if err := hits[0](); err != nil {
+		t.Fatalf("rewrite error: %v", err)
+	}
+	if body[0x0b] != opJmpRel32 || body[0x10] != opNOP {
+		t.Fatalf("rewritten je = % x, want e9 ... 90", body[0x0b:0x11])
+	}
+	if rel := int32(binary.LittleEndian.Uint32(body[0x0c:0x10])); 0x0b+5+int(rel) != 0x1b {
+		t.Fatalf("jmp target = %#x, want 0x1b", 0x0b+5+int(rel))
+	}
+
+	t.Run("matches_register_test_variant", func(t *testing.T) {
+		regBody := hexBytes(t,
+			"e8 00 00 00 00 "+ // 0x00: call offloadMedia
+				"48 85 c0 "+ // 0x05: test rax, rax
+				"74 0a "+ // 0x08: je -> 0x14
+				"e8 00 00 00 00 "+ // 0x0a: call strings.Join
+				"e8 00 00 00 00 "+ // 0x0f: call concatstring2
+				"90", // 0x14: merge
+		)
+		if got := matchOffloadMediaSkipNotes(regBody, []int{0x00}, []int{0x0a}, []int{0x0f}); len(got) != 1 {
+			t.Fatalf("got %d matches for test r64 variant, want 1", len(got))
+		}
+	})
+
+	t.Run("rejects_missing_join_in_skipped_range", func(t *testing.T) {
+		if got := matchOffloadMediaSkipNotes(orig, []int{0x00}, []int{0x1b}, []int{0x16}); len(got) != 0 {
+			t.Fatalf("got %d matches with strings.Join outside range, want 0", len(got))
+		}
+	})
+}
+
+func TestMatchUserMediaOffload(t *testing.T) {
+	// Exact shape of agy 1.5.32 artifacts.SaveMediaAsUserMediaArtifacts:
+	//   prologue; test r10,r10; je epilogue; nop; epilogue: leave; ret;
+	//   call GetUserMediaArtifactsDirectoryPath; call CompressMedia; call saveMediaToFile.
+	body := hexBytes(t,
+		"55 48 89 e5 "+ // 0x00: push rbp; mov rbp, rsp
+			"4d 85 d2 "+ // 0x04: test r10, r10
+			"74 01 "+ // 0x07: je -> 0x0a
+			"90 "+ // 0x09: options setup
+			"c9 c3 "+ // 0x0a: leave; ret
+			"e8 00 00 00 00 "+ // 0x0c: call GetUserMediaArtifactsDirectoryPath
+			"e8 00 00 00 00 "+ // 0x11: call CompressMedia
+			"e8 00 00 00 00", // 0x16: call saveMediaToFile
+	)
+	orig := slices.Clone(body)
+	hits := matchUserMediaOffload(body, []int{0x0c}, []int{0x11}, []int{0x16})
+	if len(hits) != 1 {
+		t.Fatalf("got %d matches, want 1", len(hits))
+	}
+	if err := hits[0](); err != nil {
+		t.Fatalf("rewrite error: %v", err)
+	}
+	if body[0] != opRet {
+		t.Fatalf("entry byte = %#x, want %#x (ret)", body[0], opRet)
+	}
+
+	t.Run("matches_add_rsp_pop_rbp_epilogue_at_end", func(t *testing.T) {
+		alt := hexBytes(t,
+			"55 48 89 e5 "+ // 0x00
+				"4d 85 d2 "+ // 0x04: test r10, r10
+				"74 10 "+ // 0x07: je -> 0x19
+				"90 "+ // 0x09
+				"e8 00 00 00 00 "+ // 0x0a: call dir
+				"e8 00 00 00 00 "+ // 0x0f: call compress
+				"e8 00 00 00 00 "+ // 0x14: call save
+				"48 83 c4 10 5d c3", // 0x19: add rsp, 0x10; pop rbp; ret
+		)
+		if got := matchUserMediaOffload(alt, []int{0x0a}, []int{0x0f}, []int{0x14}); len(got) != 1 {
+			t.Fatalf("got %d matches, want 1", len(got))
+		}
+	})
+
+	t.Run("rejects_non_void_return_setup", func(t *testing.T) {
+		nonVoid := hexBytes(t,
+			"55 48 89 e5 "+ // 0x00
+				"4d 85 d2 "+ // 0x04: test r10, r10
+				"74 01 "+ // 0x07: je -> 0x0a
+				"90 "+ // 0x09
+				"31 c0 c9 c3 "+ // 0x0a: xor eax, eax; leave; ret (returns value!)
+				"e8 00 00 00 00 "+ // 0x0e: call dir
+				"e8 00 00 00 00 "+ // 0x13: call compress
+				"e8 00 00 00 00", // 0x18: call save
+		)
+		if got := matchUserMediaOffload(nonVoid, []int{0x0e}, []int{0x13}, []int{0x18}); len(got) != 0 {
+			t.Fatalf("got %d matches for non-void early return, want 0", len(got))
+		}
+	})
+
+	t.Run("rejects_wrong_call_order", func(t *testing.T) {
+		if got := matchUserMediaOffload(orig, []int{0x11}, []int{0x0c}, []int{0x16}); len(got) != 0 {
+			t.Fatalf("got %d matches for out-of-order calls, want 0", len(got))
+		}
+	})
+}
+
 // TestPinnedBuild runs against a real agy: AGYBIN_TEST_BIN=/path/antigravity.
 func TestPinnedBuild(t *testing.T) {
 	src := os.Getenv("AGYBIN_TEST_BIN")
