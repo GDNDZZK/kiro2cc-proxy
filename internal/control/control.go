@@ -77,6 +77,13 @@ type Settings struct {
 	// HarnessSignatures recognize it.
 	RefuseHarnessPrompts bool                  `json:"refuse_harness_prompts"`
 	HarnessSignatures    []sysprompt.Signature `json:"harness_signatures"`
+	// SplitSystemPrompt requires requests to wrap core system instructions in
+	// <SystemPromptTag>...</SystemPromptTag>; content inside stays in agy's
+	// system prompt while surrounding sections move into a leading <intro>
+	// block on the first user message. Off, the full system prompt stays in
+	// agy's system prompt verbatim.
+	SplitSystemPrompt bool   `json:"split_system_prompt"`
+	SystemPromptTag   string `json:"system_prompt_tag"`
 	// RefuseLowToolCount refuses a request offering fewer tools than
 	// MinTools: a harness's real agentic main loop always offers its full
 	// toolset, so a request offering fewer is either non-agentic traffic or
@@ -162,7 +169,7 @@ type Settings struct {
 // DefaultSettings are the settings before the admin changes any.
 func DefaultSettings() Settings {
 	return Settings{TurnsPerAccount: 8, SnapshotTTL: "24h", SessionIdleClose: "5m", ParkTTL: "5m", LogLevel: "info", RetentionDays: 90, CaptureResponseMiB: 4,
-		RefuseHarnessPrompts: true, RefuseLowToolCount: true, MinTools: 4, WrapHarnessTools: true, RefuseHarnessTools: true, RiskControl: true, FlaggedPromptRetentionDays: 30,
+		RefuseHarnessPrompts: true, SplitSystemPrompt: true, SystemPromptTag: sysprompt.DefaultSplitTag, RefuseLowToolCount: true, MinTools: 4, WrapHarnessTools: true, RefuseHarnessTools: true, RiskControl: true, FlaggedPromptRetentionDays: 30,
 		RiskBanThreshold: 2, RiskBanDuration: "24h",
 		EgressRules:               slices.Clone(egress.DefaultRules),
 		Prices:                    slices.Clone(usage.DefaultPrices),
@@ -238,6 +245,9 @@ func (s Settings) validate() error {
 		return err
 	}
 	if err := sysprompt.ValidateSignatures(s.HarnessSignatures); err != nil {
+		return err
+	}
+	if err := sysprompt.ValidateSplitTag(s.SystemPromptTag); err != nil {
 		return err
 	}
 	if err := toolwrap.ValidateWrappers(s.ToolWrappers); err != nil {
@@ -635,6 +645,7 @@ func (c *Control) UpdateSettings(ctx context.Context, s Settings) error {
 	c.cfg.Gateway.SetIdleClose(s.SessionIdleCloseDuration())
 	c.cfg.Gateway.SetParkTTL(s.ParkTTLDuration())
 	c.cfg.Gateway.SetHarnessPrompts(s.HarnessSignatures, s.RefuseHarnessPrompts)
+	c.cfg.Gateway.SetSystemSplit(s.SplitSystemPrompt, s.SystemPromptTag)
 	c.cfg.Gateway.SetMinTools(s.MinTools, s.RefuseLowToolCount)
 	c.cfg.Gateway.SetToolWrap(s.ToolWrappers, s.WrapHarnessTools, s.ToolSignatures, s.RefuseHarnessTools)
 	c.cfg.Gateway.SetToolAffinity(s.ToolAffinityConfig())

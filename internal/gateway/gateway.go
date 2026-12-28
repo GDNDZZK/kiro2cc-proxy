@@ -80,6 +80,12 @@ type Config struct {
 	// harness's default, as HarnessSignatures recognize it.
 	RefuseHarnessPrompts bool
 	HarnessSignatures    []sysprompt.Signature
+	// SplitSystemPrompt requires requests to wrap core system instructions in
+	// <SystemPromptTag>...</SystemPromptTag>; content inside remains in agy's
+	// system prompt while surrounding sections move into a leading <intro>
+	// block on the first user message.
+	SplitSystemPrompt bool
+	SystemPromptTag   string
 	// RefuseLowToolCount refuses a request offering fewer than MinTools
 	// tools (see SetMinTools).
 	RefuseLowToolCount bool
@@ -133,6 +139,8 @@ type Gateway struct {
 	// harnessPrompts recognizes harnesses' default system prompts; nil while
 	// their refusal is off.
 	harnessPrompts atomic.Pointer[sysprompt.Detector]
+	// systemSplit holds the tag-based system prompt splitting policy; nil while off.
+	systemSplit atomic.Pointer[systemSplitConfig]
 	// minTools is how many tools a request must offer; 0 while that
 	// refusal is off.
 	minTools atomic.Int64
@@ -269,6 +277,7 @@ func New(cfg Config) (*Gateway, error) {
 	g.parkTTL.Store(int64(parkTTL))
 	g.maxWorkers.Store(int64(cfg.MaxWorkers))
 	g.SetHarnessPrompts(cfg.HarnessSignatures, cfg.RefuseHarnessPrompts)
+	g.SetSystemSplit(cfg.SplitSystemPrompt, cfg.SystemPromptTag)
 	g.SetMinTools(cfg.MinTools, cfg.RefuseLowToolCount)
 	g.SetToolWrap(cfg.ToolWrappers, cfg.WrapHarnessTools, cfg.ToolSignatures, cfg.RefuseHarnessTools)
 	g.SetToolAffinity(cfg.ToolAffinity)
@@ -305,6 +314,23 @@ func (g *Gateway) SetHarnessPrompts(signatures []sysprompt.Signature, refuse boo
 		return
 	}
 	g.harnessPrompts.Store(sysprompt.NewDetector(signatures))
+}
+
+type systemSplitConfig struct {
+	tag string
+}
+
+// SetSystemSplit turns tag-based system prompt splitting on or off and sets the
+// paired delimiter tag name. When tag is empty, sysprompt.DefaultSplitTag is used.
+func (g *Gateway) SetSystemSplit(enabled bool, tag string) {
+	if !enabled {
+		g.systemSplit.Store(nil)
+		return
+	}
+	if tag == "" {
+		tag = sysprompt.DefaultSplitTag
+	}
+	g.systemSplit.Store(&systemSplitConfig{tag: tag})
 }
 
 // SetMinTools changes the least number of tools a request must offer and
@@ -517,6 +543,10 @@ func (g *Gateway) serve(ctx context.Context, caller conv.Caller, req conv.Reques
 	if err := g.checkSystemPrompt(t); err != nil {
 		return err
 	}
+	sysPrompt, sysIntro, splitTag, err := g.splitSystemPrompt(t)
+	if err != nil {
+		return err
+	}
 	toolPlan, err := g.prepareTools(req)
 	if err != nil {
 		return err
@@ -542,7 +572,7 @@ func (g *Gateway) serve(ctx context.Context, caller conv.Caller, req conv.Reques
 		return err
 	}
 
-	r := &run{user: caller.KeyHash, keyName: caller.Name, accounts: caller.Accounts, maxWorkers: caller.MaxWorkers, evictWaiting: caller.EvictWaiting, req: req, toolPlan: toolPlan, toolFeatures: extractToolFeatures(toolPlan.Upstream), t: t, model: model, offered: offered, group: rec.QuotaGroup, exclude: map[string]bool{}, reuse: true}
+	r := &run{user: caller.KeyHash, keyName: caller.Name, accounts: caller.Accounts, maxWorkers: caller.MaxWorkers, evictWaiting: caller.EvictWaiting, req: req, toolPlan: toolPlan, sessionKey: sessionContractKey(toolPlan, splitTag), toolFeatures: extractToolFeatures(toolPlan.Upstream), t: t, systemPrompt: sysPrompt, systemIntro: sysIntro, model: model, offered: offered, group: rec.QuotaGroup, exclude: map[string]bool{}, reuse: true}
 	keys := g.conversationKeys(r)
 	g.applyConversation(r, keys)
 
@@ -606,6 +636,21 @@ func (g *Gateway) checkSystemPrompt(t *transcript) *conv.Error {
 	return &conv.Error{Kind: conv.ErrForbidden, Message: fmt.Sprintf(
 		"request rejected: your system prompt matched '%s'. replace it with your own\n\n%s",
 		strings.Join(sysprompt.Harnesses(matches), "', '"), sysprompt.Excerpts(t.system, matches))}
+}
+
+// splitSystemPrompt enforces and extracts the configured <tag>...</tag> block
+// when system-prompt splitting is enabled. While disabled, t.system passes
+// through verbatim into agy's system prompt with no leading user <intro>.
+func (g *Gateway) splitSystemPrompt(t *transcript) (sysPrompt, sysIntro, splitTag string, convErr *conv.Error) {
+	cfg := g.systemSplit.Load()
+	if cfg == nil {
+		return t.system, "", "", nil
+	}
+	res, err := sysprompt.Split(t.system, cfg.tag)
+	if err != nil {
+		return "", "", "", &conv.Error{Kind: conv.ErrForbidden, Message: "request rejected: " + err.Error()}
+	}
+	return res.System, res.Intro, cfg.tag, nil
 }
 
 // checkToolCount refuses, while that is on, a request offering fewer tools
@@ -719,9 +764,12 @@ type run struct {
 	evictWaiting bool
 	req          conv.Request
 	toolPlan     *toolwrap.Plan
+	sessionKey   string
 	toolFeatures toolFeatureSet
 	affinityRes  *affinityReservation
 	t            *transcript
+	systemPrompt string
+	systemIntro  string
 	model        modelChoice
 	// offered is the merged catalog the model was found in.
 	offered []modelEntry
@@ -1069,7 +1117,7 @@ func (g *Gateway) record(at *activeTurn, r *run, reply *conv.Message, steps int)
 		User:      r.user,
 		Account:   at.account.ID(),
 		SessionID: at.sess.id,
-		ToolsKey:  toolsKeyForPlan(r.toolPlan),
+		ToolsKey:  r.sessionKey,
 		Count:     count,
 		Hash:      hash,
 		Steps:     steps,

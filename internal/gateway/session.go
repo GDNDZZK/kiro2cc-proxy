@@ -81,7 +81,7 @@ func (g *Gateway) start(ctx context.Context, r *run) (*activeTurn, *attemptFailu
 			failure.sessionID = snap.SessionID
 			return nil, failure
 		}
-		toolsChanged := snap.ToolsKey != toolsKeyForPlan(r.toolPlan) ||
+		toolsChanged := snap.ToolsKey != r.sessionKey ||
 			g.liveSessionAffinityIncompatible(snap.Account, snap.SessionID, r.toolFeatures)
 		if toolsChanged {
 			if g.toolAffinityConfig().Enabled && !g.hasCompatibleAvailableAccount(r, snap.Account) {
@@ -593,7 +593,7 @@ func (g *Gateway) startFresh(ctx context.Context, r *run, reason ReplayReason) (
 				g.releaseClaim(at)
 				return nil, g.cancelledOn(account.ID(), at.sess.id)
 			}
-			g.launch(at, account, r, slug, tier, freshPrompt(r.t, r.toolPlan), 0)
+			g.launch(at, account, r, slug, tier, freshPrompt(r.t, r.toolPlan, r.systemIntro), 0)
 			return at, nil
 		}
 		g.releaseAffinity(r)
@@ -1090,7 +1090,7 @@ func sessionSpec(account *pool.Account, binding *bridge.Binding, r *run) agy.Ses
 			Headers: []agy.HTTPHeader{{Name: bridge.TokenHeader, Value: binding.Token()}},
 		}},
 		AllowedTools: allowedToolNames(r.toolPlan.Upstream),
-		SystemAppend: appendedPrompt(r.t.system),
+		SystemAppend: appendedPrompt(r.systemPrompt),
 	}
 }
 

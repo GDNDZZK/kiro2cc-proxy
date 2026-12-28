@@ -174,6 +174,8 @@ func runServe(args []string) error {
 		KeepForQuota:         monitor.KeepForQuota,
 		RefuseHarnessPrompts: settings.RefuseHarnessPrompts,
 		HarnessSignatures:    settings.HarnessSignatures,
+		SplitSystemPrompt:    settings.SplitSystemPrompt,
+		SystemPromptTag:      settings.SystemPromptTag,
 		RefuseLowToolCount:   settings.RefuseLowToolCount,
 		MinTools:             settings.MinTools,
 		WrapHarnessTools:     settings.WrapHarnessTools,

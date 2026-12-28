@@ -1131,7 +1131,7 @@ func TestFreshPromptCarriesHistoryImages(t *testing.T) {
 		{Role: conv.RoleAssistant, Text: "seen"},
 		{Role: conv.RoleUser, Text: "newest", Media: []conv.Media{{Data: "CCCC", MimeType: "application/pdf"}}},
 	}
-	blocks := freshPrompt(newTranscript(messages), nil)
+	blocks := freshPrompt(newTranscript(messages), nil, "")
 
 	var got []string
 	for _, block := range blocks[:len(blocks)-1] {
@@ -5238,7 +5238,7 @@ func TestGatewayToolWrapRoundTripParallelHistoryAndRefusal(t *testing.T) {
 		{Role: conv.RoleAssistant, ToolCalls: []conv.ToolCall{{ID: "c1", Name: "edit", Arguments: json.RawMessage(`{"path":"a.go","edits":[{"oldText":"1","newText":"2"}]}`)}, {ID: "c2", Name: "read", Arguments: json.RawMessage(`{"path":"a.go","offset":9007199254740993}`)}}},
 		{Role: conv.RoleTool, ToolCallID: "c1", ToolName: "edit", Text: "ok"},
 		user("next"),
-	}), plan)
+	}), plan, "")
 	histText := histBlocks[0].Text
 	if !strings.Contains(histText, `name="mcp_local_fs_edit"`) || !strings.Contains(histText, `"find":"1"`) || strings.Contains(histText, `"oldText"`) {
 		t.Fatalf("replayed history did not translate to wrapper form:\n%s", histText)
@@ -5339,5 +5339,150 @@ func TestGatewayToolWrapRoundTripParallelHistoryAndRefusal(t *testing.T) {
 	refused := h.complete(ctx, "carol", conv.Request{Model: model, Tools: drifted, Messages: []conv.Message{user("hi")}})
 	if refused.err == nil || refused.err.Kind != conv.ErrForbidden || !strings.Contains(refused.err.Message, "unexpected_param") {
 		t.Fatalf("expected ErrForbidden mentioning unexpected_param, got %+v", refused)
+	}
+}
+
+func TestSystemPromptSplit(t *testing.T) {
+	h := newHarness(t, 1, nil)
+	ctx := context.Background()
+	const model = "gemini-3.8-flash"
+
+	h.gw.SetHarnessPrompts([]sysprompt.Signature{{Name: "OpenCode", Phrases: []string{"You are opencode,"}}}, true)
+	h.gw.SetSystemSplit(true, sysprompt.DefaultSplitTag)
+
+	// 1. Missing or empty system prompt is rejected with 403.
+	if res := h.complete(ctx, "alice", conv.Request{Model: model, Messages: []conv.Message{user("hi")}}); res.err == nil || res.err.Kind != conv.ErrForbidden {
+		t.Fatalf("empty system should be refused with ErrForbidden, got %+v", res)
+	}
+	if res := h.complete(ctx, "alice", conv.Request{Model: model, Messages: []conv.Message{{Role: conv.RoleSystem, Text: "plain prompt"}, user("hi")}}); res.err == nil || res.err.Kind != conv.ErrForbidden {
+		t.Fatalf("untagged system should be refused with ErrForbidden, got %+v", res)
+	}
+
+	// 2. Signature check still evaluates the full pre-split prompt (including text outside the tag).
+	leaked := conv.Request{
+		Model: model,
+		Messages: []conv.Message{
+			{Role: conv.RoleSystem, Text: "<core_instructions>Be concise.</core_instructions>\n\nYou are opencode, an agent."},
+			user("hi"),
+		},
+	}
+	if res := h.complete(ctx, "alice", leaked); res.err == nil || res.err.Kind != conv.ErrForbidden || !strings.Contains(res.err.Message, "OpenCode") {
+		t.Fatalf("expected OpenCode signature refusal ahead of split, got %+v", res)
+	}
+
+	// 3. Valid paired tag splits core into SystemAppend (tags stripped) and
+	// surrounding context into a leading <intro> block on the first user turn.
+	msgs := []conv.Message{
+		{Role: conv.RoleSystem, Text: "<core_instructions>\nBe brief.\n</core_instructions>"},
+		{Role: conv.RoleSystem, Text: "<env>\nPlatform: linux\n</env>"},
+		user("hello"),
+	}
+	first := h.complete(ctx, "alice", conv.Request{Model: model, Messages: msgs})
+	if first.err != nil {
+		t.Fatalf("first split request failed: %v", first.err)
+	}
+	opened := h.requests("session/new")
+	if len(opened) != 1 {
+		t.Fatalf("session/new count = %d, want 1", len(opened))
+	}
+	if got := opened[0].Params.Meta.Antigravity.SystemPrompt.Append; got != instructionsOpen+"\nBe brief.\n"+instructionsClose {
+		t.Fatalf("SystemAppend = %q, want core only without delimiter tags", got)
+	}
+	prompts := h.requests("session/prompt")
+	wantFirstPrompt := introOpen + "\n<env>\nPlatform: linux\n</env>\n" + introClose + "\n\nhello"
+	if got := prompts[0].Params.Prompt[0].Text; got != wantFirstPrompt {
+		t.Fatalf("first user prompt = %q, want %q", got, wantFirstPrompt)
+	}
+
+	// 4. Warm follow-up reuses the session and does not repeat <intro>.
+	msgs = append(msgs, conv.Message{Role: conv.RoleAssistant, Text: first.text}, user("next"))
+	second := h.complete(ctx, "alice", conv.Request{Model: model, Messages: msgs})
+	if second.err != nil {
+		t.Fatalf("second warm request failed: %v", second.err)
+	}
+	if n := len(h.requests("session/new")); n != 1 {
+		t.Fatalf("warm turn opened a new session: count=%d", n)
+	}
+	if got := h.requests("session/prompt")[1].Params.Prompt[0].Text; got != "next" {
+		t.Fatalf("warm prompt = %q, want %q without repeated intro", got, "next")
+	}
+
+	// 5. Hot-reloading split off invalidates the warm session and replays with the full raw system prompt.
+	h.gw.SetSystemSplit(false, sysprompt.DefaultSplitTag)
+	msgs = append(msgs, conv.Message{Role: conv.RoleAssistant, Text: second.text}, user("third"))
+	third := h.complete(ctx, "alice", conv.Request{Model: model, Messages: msgs})
+	if third.err != nil {
+		t.Fatalf("third request after disabling split failed: %v", third.err)
+	}
+	opened = h.requests("session/new")
+	if len(opened) != 2 {
+		t.Fatalf("disabling split should open a new session, got count=%d", len(opened))
+	}
+	if got := opened[1].Params.Meta.Antigravity.SystemPrompt.Append; !strings.Contains(got, "<core_instructions>") || !strings.Contains(got, "<env>") {
+		t.Fatalf("disabled split should send raw system verbatim, got %q", got)
+	}
+	if got := h.requests("session/prompt")[2].Params.Prompt[0].Text; strings.HasPrefix(got, introOpen) {
+		t.Fatalf("disabled split should not start with <intro>, got %q", got)
+	}
+
+	// 6. Core-only tagged prompt (nothing outside tags) emits no <intro> block.
+	h.gw.SetSystemSplit(true, "my_core")
+	onlyCore := h.complete(ctx, "bob", conv.Request{
+		Model: model,
+		Messages: []conv.Message{
+			{Role: conv.RoleSystem, Text: "<my_core>Strict rules</my_core>"},
+			user("ping"),
+		},
+	})
+	if onlyCore.err != nil {
+		t.Fatalf("core-only split failed: %v", onlyCore.err)
+	}
+	lastPrompt := h.requests("session/prompt")[len(h.requests("session/prompt"))-1].Params.Prompt[0].Text
+	if lastPrompt != "ping" {
+		t.Fatalf("core-only prompt = %q, want %q", lastPrompt, "ping")
+	}
+
+	// 7. Flagged prompts fingerprint and store the full pre-split prompt.
+	rawRisky := "<my_core>Core prompt</my_core>\n\n<env>Host</env>"
+	r1 := h.complete(ctx, "bob", conv.Request{
+		Model: model,
+		Messages: []conv.Message{
+			{Role: conv.RoleSystem, Text: rawRisky},
+			user("start"),
+		},
+	})
+	if r1.err != nil {
+		t.Fatalf("r1 = %+v", r1)
+	}
+	risky := h.complete(ctx, "bob", conv.Request{
+		Model: model,
+		Messages: []conv.Message{
+			{Role: conv.RoleSystem, Text: rawRisky},
+			user("start"),
+			{Role: conv.RoleAssistant, Text: r1.text},
+			user("@risk429"),
+		},
+	})
+	if risky.err == nil || risky.err.Kind != conv.ErrRiskControl {
+		t.Fatalf("expected ErrRiskControl, got %+v", risky)
+	}
+	h.flags.mu.Lock()
+	var flagged []FlaggedPrompt
+	if len(h.flags.flagged) > 0 {
+		flagged = append(flagged, h.flags.flagged...)
+	}
+	h.flags.mu.Unlock()
+	if len(flagged) != 1 || flagged[0].Text != rawRisky || flagged[0].Fingerprint != sysprompt.Fingerprint(rawRisky) {
+		t.Fatalf("flagged = %+v, want full pre-split text %q", flagged, rawRisky)
+	}
+	blocked := h.complete(ctx, "carol", conv.Request{
+		Model: model,
+		Messages: []conv.Message{
+			{Role: conv.RoleSystem, Text: rawRisky},
+			user("hello"),
+		},
+	})
+	if blocked.err == nil || blocked.err.Kind != conv.ErrRiskControl {
+		t.Fatalf("expected subsequent request with flagged pre-split prompt to be rejected, got %+v", blocked)
 	}
 }

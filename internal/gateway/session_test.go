@@ -58,7 +58,7 @@ func TestUpstreamPromptsAreDesensitized(t *testing.T) {
 	if strings.Contains(fm, "mcpServers:") {
 		t.Errorf("profile frontmatter must omit mcpServers so _meta.antigravity.eagerMcpServers applies:\n%s", fm)
 	}
-	for _, want := range []string{"<history>", "manage_task", "list_resources", "read_resource", "<ADDITIONAL_METADATA>", "parallel"} {
+	for _, want := range []string{"<intro>", "<history>", "manage_task", "list_resources", "read_resource", "<ADDITIONAL_METADATA>", "parallel"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("tool profile body missing %q:\n%s", want, body)
 		}

@@ -1055,6 +1055,8 @@ views.settings = (container, openTopic) => {
     const riskBanThreshold = h("input", { type: "number", min: 0, max: 1000, value: s.risk_ban_threshold });
     const riskBanDuration = h("input", { value: s.risk_ban_duration, pattern: "[0-9hms.]+", placeholder: t("settings.risk.ban_duration.placeholder") });
     const refuseHarness = h("input", { type: "checkbox", checked: s.refuse_harness_prompts });
+    const splitSystem = h("input", { type: "checkbox", checked: s.split_system_prompt });
+    const systemPromptTag = h("input", { required: true, pattern: "[A-Za-z][A-Za-z0-9_-]{0,63}", value: s.system_prompt_tag });
     const refuseLowToolCount = h("input", { type: "checkbox", checked: s.refuse_low_tool_count });
     const minTools = h("input", { type: "number", min: 1, max: 64, value: s.min_tools });
     // The harness signatures are edited as JSON; ↺ puts back the built-in list.
@@ -1112,6 +1114,7 @@ views.settings = (container, openTopic) => {
           turns_per_account: Number(turns.value), max_workers: Number(maxWorkers.value), snapshot_ttl: ttl.value, session_idle_close: idleClose.value, park_ttl: parkTTL.value, log_level: level.value,
           retention_days: Number(retention.value), prices: prices.read(),
           refuse_harness_prompts: refuseHarness.checked, harness_signatures: readSignatures(),
+          split_system_prompt: splitSystem.checked, system_prompt_tag: systemPromptTag.value.trim(),
           refuse_low_tool_count: refuseLowToolCount.checked, min_tools: Number(minTools.value),
           wrap_harness_tools: wrapHarnessTools.checked, refuse_harness_tools: refuseHarnessTools.checked,
           tool_affinity_routing: toolAffinityRouting.checked,
@@ -1185,6 +1188,11 @@ views.settings = (container, openTopic) => {
         h("p", { class: "muted" }, t("settings.signatures.note")),
         signatures,
         h("div", { class: "row", style: "margin-top:8px" }, signaturesReset),
+        h("h3", {}, t("settings.split_system")),
+        h("div", { class: "row" },
+          h("span", { class: "with-reset" }, h("label", { class: "check" }, splitSystem, t("settings.split_system.enable")), resetButton(splitSystem, d.split_system_prompt)),
+          h("label", {}, t("settings.split_system.tag"), withReset(systemPromptTag, d.system_prompt_tag))),
+        h("p", { class: "muted" }, t("settings.split_system.note")),
         h("h3", {}, t("settings.min_tools")),
         h("div", { class: "row" },
           h("span", { class: "with-reset" }, h("label", { class: "check" }, refuseLowToolCount, t("settings.min_tools.enable")), resetButton(refuseLowToolCount, d.refuse_low_tool_count)),

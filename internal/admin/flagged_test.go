@@ -180,7 +180,7 @@ func TestKeyRiskControlAutoBanAndEnable(t *testing.T) {
 	hash := keyRec.Hash
 
 	now := time.Now()
-	badPrompt := "You are a risky test system prompt."
+	badPrompt := "<core_instructions>You are a risky test system prompt.</core_instructions>"
 	if err := e.flags.Flag(ctx, gateway.FlaggedPrompt{
 		Fingerprint: sysprompt.Fingerprint(badPrompt),
 		Text:        badPrompt,
@@ -269,7 +269,8 @@ func TestKeyRiskControlAutoBanAndEnable(t *testing.T) {
 		t.Fatalf("after hit 2 = %+v", kv)
 	}
 	// Clean prompts are now blocked too while suspended, while /user/api/key still shows status.
-	if err := runReq("Clean prompt."); err == nil || err.Kind != conv.ErrRiskControl || !strings.Contains(err.Message, "suspended until") {
+	cleanPrompt := "<core_instructions>Clean prompt.</core_instructions>"
+	if err := runReq(cleanPrompt); err == nil || err.Kind != conv.ErrRiskControl || !strings.Contains(err.Message, "suspended until") {
 		t.Fatalf("clean prompt while suspended = %+v", err)
 	}
 	userView := e.client("203.0.113.5").do("GET", "/user/api/key", nil, map[string]string{"Authorization": "Bearer " + token})
@@ -284,7 +285,7 @@ func TestKeyRiskControlAutoBanAndEnable(t *testing.T) {
 	if kv := getKeyView(); kv["banned_at"] != nil || kv["banned_until"] != nil || kv["risk_hits"] != float64(0) {
 		t.Fatalf("after enable = %+v", kv)
 	}
-	if err := runReq("Clean prompt."); err != nil {
+	if err := runReq(cleanPrompt); err != nil {
 		t.Fatalf("clean prompt after enable = %+v", err)
 	}
 
@@ -306,7 +307,7 @@ func TestKeyRiskControlAutoBanAndEnable(t *testing.T) {
 	if kv := getKeyView(); kv["banned_at"] == nil || kv["banned_until"] != nil {
 		t.Fatalf("after manual ban = %+v", kv)
 	}
-	if err := runReq("Clean prompt."); err == nil || !strings.Contains(err.Message, "re-enable") {
+	if err := runReq(cleanPrompt); err == nil || !strings.Contains(err.Message, "re-enable") {
 		t.Fatalf("clean prompt under manual ban = %+v", err)
 	}
 	if r := c.do("POST", "/admin/api/keys/"+hash+"/enable", nil, nil); r.status != http.StatusOK {

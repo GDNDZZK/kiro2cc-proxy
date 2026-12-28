@@ -55,6 +55,8 @@ func (h *Handler) putSettings(w http.ResponseWriter, r *http.Request) {
 	// Pre-populate only scalar defaults for omitted fields; slice fields MUST
 	// stay nil so json.Decode never mutates live slices or inherits old rows.
 	s := control.Settings{
+		SplitSystemPrompt:         cur.SplitSystemPrompt,
+		SystemPromptTag:           cur.SystemPromptTag,
 		WrapHarnessTools:          cur.WrapHarnessTools,
 		RefuseHarnessTools:        cur.RefuseHarnessTools,
 		ToolAffinityRouting:       cur.ToolAffinityRouting,

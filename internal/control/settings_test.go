@@ -65,6 +65,21 @@ func TestLoadSettingsHarnessSignatures(t *testing.T) {
 	if len(s.HarnessSignatures) != len(sysprompt.DefaultSignatures) || !s.RefuseHarnessPrompts {
 		t.Fatalf("refuse %v with %d signatures, want it on with the defaults", s.RefuseHarnessPrompts, len(s.HarnessSignatures))
 	}
+	if !s.SplitSystemPrompt || s.SystemPromptTag != sysprompt.DefaultSplitTag {
+		t.Fatalf("split = %v tag = %q, want true / %q", s.SplitSystemPrompt, s.SystemPromptTag, sysprompt.DefaultSplitTag)
+	}
+	// Stored false and custom tag override defaults; invalid tag is rejected.
+	if err := st.SetSetting(context.Background(), settingsKey, map[string]any{"split_system_prompt": false, "system_prompt_tag": "my_core"}); err != nil {
+		t.Fatal(err)
+	}
+	if s, err = LoadSettings(context.Background(), st); err != nil || s.SplitSystemPrompt || s.SystemPromptTag != "my_core" {
+		t.Fatalf("stored split = %v tag = %q err = %v, want false / my_core", s.SplitSystemPrompt, s.SystemPromptTag, err)
+	}
+	bad := DefaultSettings()
+	bad.SystemPromptTag = "intro"
+	if err := bad.validate(); err == nil {
+		t.Fatal("reserved system_prompt_tag 'intro' passed validation")
+	}
 
 	// Stored false overrides the default.
 	if err := st.SetSetting(context.Background(), settingsKey, map[string]any{"refuse_harness_prompts": false}); err != nil {

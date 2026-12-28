@@ -130,6 +130,20 @@ func toolsKeyForPlan(plan *toolwrap.Plan) string {
 	return hashString(b.String())
 }
 
+// sessionContractKey extends toolsKeyForPlan with the active system-prompt
+// split tag (empty when splitting is off) so toggling splitting or changing the
+// tag invalidates snapshots built under the prior prompt layout.
+func sessionContractKey(plan *toolwrap.Plan, splitTag string) string {
+	base := toolsKeyForPlan(plan)
+	if splitTag == "" {
+		return base
+	}
+	var b strings.Builder
+	writeLenPrefixed(&b, base)
+	writeLenPrefixed(&b, "split:"+splitTag)
+	return hashString(b.String())
+}
+
 func writeLenPrefixed(b *strings.Builder, s string) {
 	b.WriteString(strconv.Itoa(len(s)))
 	b.WriteByte(':')
@@ -145,6 +159,8 @@ const (
 	deltaPrompt        = "The messages above were added after your last reply (tool results, user messages, earlier assistant replies, and system notes). Attached media are numbered in order. Continue the conversation from there."
 	deltaURI           = "transcript://delta"
 	historyPlaceholder = "[Media in original transcript]"
+	introOpen          = "<intro>"
+	introClose         = "</intro>"
 	steeringOpen       = "<additional-context>"
 	steeringClose      = "</additional-context>"
 )
@@ -264,11 +280,11 @@ func newestInput(body []conv.Message) int {
 	return len(body)
 }
 
-// freshPrompt is the whole input for a new session: history, then the
-// newest user input verbatim. Media attachments come with it, the history's
-// first and then the newest input's. The leading system messages travel in
-// agy's system prompt (sessionSpec).
-func freshPrompt(t *transcript, plan *toolwrap.Plan) []agy.ContentBlock {
+// freshPrompt is the whole input for a new session: optional leading intro
+// (surrounding system-prompt sections moved out of SystemAppend), history,
+// then the newest user input verbatim. Media attachments come with it, the
+// history's first and then the newest input's.
+func freshPrompt(t *transcript, plan *toolwrap.Plan, intro string) []agy.ContentBlock {
 	body := t.body
 	inputStart := newestInput(body)
 	history, media := renderHistory(body[:inputStart], plan)
@@ -282,6 +298,9 @@ func freshPrompt(t *transcript, plan *toolwrap.Plan) []agy.ContentBlock {
 		}
 	}
 	var sections []string
+	if intro != "" {
+		sections = append(sections, introOpen+"\n"+intro+"\n"+introClose)
+	}
 	if history != "" {
 		sections = append(sections, history)
 	}
