@@ -160,6 +160,14 @@ func TestExcerpts(t *testing.T) {
 	if got := Excerpts("clean", nil); got != "" {
 		t.Errorf("no matches: got %q", got)
 	}
+
+	if got := QuoteExcerpts("clean", nil); got != nil {
+		t.Errorf("QuoteExcerpts(nil) = %v, want nil", got)
+	}
+	allQuoted := QuoteExcerpts(system, d.Detect(system))
+	if len(allQuoted) != 8 {
+		t.Errorf("QuoteExcerpts(8 paragraphs) len = %d, want 8", len(allQuoted))
+	}
 }
 
 func TestEditedSignatures(t *testing.T) {

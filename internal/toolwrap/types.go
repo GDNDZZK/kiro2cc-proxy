@@ -96,7 +96,9 @@ type Incomplete struct {
 type Match struct {
 	Harness string `json:"harness"`
 	Tool    string `json:"tool"`
+	Field   string `json:"field,omitempty"`
 	Detail  string `json:"detail"`
+	Excerpt string `json:"excerpt,omitempty"`
 }
 
 // ToolStatus describes what Stage 1 did to one incoming tool.

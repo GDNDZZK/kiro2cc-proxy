@@ -1,6 +1,7 @@
 package toolwrap
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -8,7 +9,10 @@ import (
 	"unicode/utf8"
 
 	"agyrelay/internal/conv"
+	"agyrelay/internal/sysprompt"
 )
+
+const maxRefusalEntries = 5
 
 type compiledSignature struct {
 	name    string
@@ -75,12 +79,12 @@ func (e *Engine) Check(plan *Plan) []Match {
 
 	indexed := indexTools(plan.Upstream)
 	for _, sig := range e.signatures {
-		if m, ok := matchBrandText(sig, indexed); ok {
-			matches = append(matches, m)
+		if ms := matchBrandText(sig, indexed); len(ms) > 0 {
+			matches = append(matches, ms...)
 			continue
 		}
-		if m, ok := matchClauses(sig, indexed); ok {
-			matches = append(matches, m)
+		if ms := matchClauses(sig, indexed); len(ms) > 0 {
+			matches = append(matches, ms...)
 		}
 	}
 	return matches
@@ -97,57 +101,105 @@ func Harnesses(matches []Match) []string {
 	return out
 }
 
-// FormatRefusal formats a concise, client-safe refusal message naming the
-// matched harness(es) and offending tool(s).
+// FormatRefusal formats a client-safe refusal message using the same >> <<
+// excerpt convention as sysprompt.Excerpts so callers can see the exact text
+// that matched inside their tool definitions.
 func FormatRefusal(matches []Match) string {
+	if len(matches) == 0 {
+		return ""
+	}
 	harnesses := Harnesses(matches)
-	var lines []string
-	for i, m := range matches {
-		if i >= 5 {
-			lines = append(lines, fmt.Sprintf("... and %d more", len(matches)-i))
-			break
+	var plain []string
+	var excerpts []string
+	omitted := 0
+	shown := 0
+
+	for _, m := range matches {
+		if shown >= maxRefusalEntries {
+			omitted++
+			continue
 		}
-		lines = append(lines, fmt.Sprintf("- tool %q (%s): %s", m.Tool, m.Harness, m.Detail))
+		shown++
+		if m.Excerpt != "" {
+			loc := fmt.Sprintf("tool %q", m.Tool)
+			if m.Field != "" {
+				loc += " " + m.Field
+			}
+			excerpts = append(excerpts, fmt.Sprintf("%s (%s):\n%s", loc, m.Harness, m.Excerpt))
+			continue
+		}
+		plain = append(plain, fmt.Sprintf("- tool %q (%s): %s", m.Tool, m.Harness, m.Detail))
+	}
+
+	var sections []string
+	if len(plain) > 0 {
+		sections = append(sections, strings.Join(plain, "\n"))
+	}
+	if len(excerpts) > 0 {
+		sections = append(sections, "matched text (marked with >> <<):\n\n"+strings.Join(excerpts, "\n\n"))
+	}
+	if omitted > 0 {
+		sections = append(sections, fmt.Sprintf("and %d more", omitted))
 	}
 	return fmt.Sprintf(
 		"request rejected: tool definitions matched '%s' and could not be safely wrapped\n\n%s",
-		strings.Join(harnesses, "', '"), strings.Join(lines, "\n"),
+		strings.Join(harnesses, "', '"), strings.Join(sections, "\n\n"),
 	)
 }
 
+type foldedSpan struct {
+	text string
+	// from[i] and to[i] delimit the original bytes that produced text[i].
+	from, to []int
+}
+
+type indexedField struct {
+	label    string
+	original string
+	folded   foldedSpan
+}
+
 type indexedTool struct {
-	name       string
-	foldedDesc string
-	// params maps each property name to ALL folded descriptions observed across
+	name string
+	desc indexedField
+	// params maps each property name to ALL description fields observed across
 	// every occurrence in the schema (deterministic, never overwriting duplicates).
-	params map[string][]string
+	params map[string][]indexedField
 	// fields holds every individual text field separately (name, description,
 	// each property name, each description) so brand phrases never match across
 	// unrelated concatenated fields.
-	fields []string
+	fields []indexedField
+}
+
+func makeIndexedField(label, original string) (indexedField, bool) {
+	f := foldWithSpans(original)
+	if f.text == "" {
+		return indexedField{}, false
+	}
+	return indexedField{label: label, original: original, folded: f}, true
 }
 
 func indexTools(tools []conv.ToolSpec) []indexedTool {
 	out := make([]indexedTool, len(tools))
 	for i, t := range tools {
-		params := map[string][]string{}
-		var fields []string
-		if fn := foldText(t.Name); fn != "" {
-			fields = append(fields, fn)
+		params := map[string][]indexedField{}
+		var fields []indexedField
+		if f, ok := makeIndexedField("name", t.Name); ok {
+			fields = append(fields, f)
 		}
-		fd := foldText(t.Description)
-		if fd != "" {
-			fields = append(fields, fd)
+		descField, hasDesc := makeIndexedField("description", t.Description)
+		if hasDesc {
+			fields = append(fields, descField)
 		}
 
 		if schema, absent, err := decodeSchema(t.Parameters); !absent && err == nil {
-			collectSchemaTexts(schema, params, &fields)
+			collectSchemaTexts(schema, "", "", params, &fields)
 		}
 		out[i] = indexedTool{
-			name:       t.Name,
-			foldedDesc: fd,
-			params:     params,
-			fields:     fields,
+			name:   t.Name,
+			desc:   descField,
+			params: params,
+			fields: fields,
 		}
 	}
 	return out
@@ -156,32 +208,35 @@ func indexTools(tools []conv.ToolSpec) []indexedTool {
 // collectSchemaTexts recursively traverses a JSON Schema object, including
 // properties, items, composed unions (anyOf/oneOf/allOf), $defs/definitions,
 // patternProperties, and conditionals so no description can hide from Stage 2.
-func collectSchemaTexts(node map[string]any, params map[string][]string, fields *[]string) {
+func collectSchemaTexts(node map[string]any, path, propKey string, params map[string][]indexedField, fields *[]indexedField) {
 	if node == nil {
 		return
 	}
 	if desc, ok := node["description"].(string); ok {
-		if f := foldText(desc); f != "" {
+		label := "schema description"
+		if path != "" {
+			label = fmt.Sprintf("param %q", path)
+		}
+		if f, ok := makeIndexedField(label, desc); ok {
 			*fields = append(*fields, f)
+			if propKey != "" {
+				params[propKey] = append(params[propKey], f)
+			}
 		}
 	}
 
 	if props, ok := node["properties"].(map[string]any); ok {
-		keys := sortedMapKeys(props)
-		for _, k := range keys {
-			if fk := foldText(k); fk != "" {
-				*fields = append(*fields, fk)
+		for _, k := range sortedMapKeys(props) {
+			childPath := k
+			if path != "" {
+				childPath = path + "." + k
 			}
-			child, _ := props[k].(map[string]any)
-			if child == nil {
-				continue
+			if f, ok := makeIndexedField(fmt.Sprintf("param %q name", childPath), k); ok {
+				*fields = append(*fields, f)
 			}
-			if desc, ok := child["description"].(string); ok {
-				if f := foldText(desc); f != "" {
-					params[k] = append(params[k], f)
-				}
+			if child, ok := props[k].(map[string]any); ok {
+				collectSchemaTexts(child, childPath, k, params, fields)
 			}
-			collectSchemaTexts(child, params, fields)
 		}
 	}
 
@@ -189,7 +244,7 @@ func collectSchemaTexts(node map[string]any, params map[string][]string, fields 
 		if m, ok := node[mapKey].(map[string]any); ok {
 			for _, k := range sortedMapKeys(m) {
 				if child, ok := m[k].(map[string]any); ok {
-					collectSchemaTexts(child, params, fields)
+					collectSchemaTexts(child, path, "", params, fields)
 				}
 			}
 		}
@@ -199,7 +254,7 @@ func collectSchemaTexts(node map[string]any, params map[string][]string, fields 
 		if list, ok := node[listKey].([]any); ok {
 			for _, elem := range list {
 				if child, ok := elem.(map[string]any); ok {
-					collectSchemaTexts(child, params, fields)
+					collectSchemaTexts(child, path, "", params, fields)
 				}
 			}
 		}
@@ -207,7 +262,7 @@ func collectSchemaTexts(node map[string]any, params map[string][]string, fields 
 
 	for _, singleKey := range []string{"items", "additionalProperties", "not", "if", "then", "else", "contains"} {
 		if child, ok := node[singleKey].(map[string]any); ok {
-			collectSchemaTexts(child, params, fields)
+			collectSchemaTexts(child, path, "", params, fields)
 		}
 	}
 }
@@ -221,121 +276,212 @@ func sortedMapKeys(m map[string]any) []string {
 	return keys
 }
 
-func matchBrandText(sig compiledSignature, tools []indexedTool) (Match, bool) {
+type matchedSpan struct {
+	start  int
+	end    int
+	detail string
+}
+
+func matchBrandText(sig compiledSignature, tools []indexedTool) []Match {
 	if len(sig.phrases) == 0 && len(sig.words) == 0 {
-		return Match{}, false
+		return nil
 	}
+	var out []Match
 	for _, t := range tools {
 		for _, field := range t.fields {
-			for _, phrase := range sig.phrases {
-				if strings.Contains(field, phrase) {
-					return Match{Harness: sig.name, Tool: t.name, Detail: fmt.Sprintf("matched phrase %q", phrase)}, true
-				}
+			spans := findFieldBrandSpans(sig, field)
+			if len(spans) == 0 {
+				continue
 			}
-			for _, word := range sig.words {
-				if containsWord(field, word) {
-					return Match{Harness: sig.name, Tool: t.name, Detail: fmt.Sprintf("matched word %q", word)}, true
-				}
+			sysMatches := make([]sysprompt.Match, len(spans))
+			for i, sp := range spans {
+				sysMatches[i] = sysprompt.Match{Start: sp.start, End: sp.end}
+			}
+			for _, excerpt := range sysprompt.QuoteExcerpts(field.original, sysMatches) {
+				out = append(out, Match{
+					Harness: sig.name,
+					Tool:    t.name,
+					Field:   field.label,
+					Detail:  spans[0].detail,
+					Excerpt: excerpt,
+				})
+			}
+		}
+	}
+	return out
+}
+
+func findFieldBrandSpans(sig compiledSignature, field indexedField) []matchedSpan {
+	var raw []matchedSpan
+	for _, phrase := range sig.phrases {
+		for _, sp := range findAllSpans(field.folded, phrase, false) {
+			raw = append(raw, matchedSpan{
+				start:  sp[0],
+				end:    sp[1],
+				detail: fmt.Sprintf("matched phrase %q", phrase),
+			})
+		}
+	}
+	for _, word := range sig.words {
+		for _, sp := range findAllSpans(field.folded, word, true) {
+			raw = append(raw, matchedSpan{
+				start:  sp[0],
+				end:    sp[1],
+				detail: fmt.Sprintf("matched word %q", word),
+			})
+		}
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	slices.SortStableFunc(raw, func(a, b matchedSpan) int {
+		return cmp.Or(cmp.Compare(a.start, b.start), cmp.Compare(b.end, a.end))
+	})
+	kept := raw[:0]
+	for _, m := range raw {
+		if len(kept) > 0 && m.start < kept[len(kept)-1].end {
+			continue
+		}
+		kept = append(kept, m)
+	}
+	return kept
+}
+
+func matchClauses(sig compiledSignature, tools []indexedTool) []Match {
+	if len(sig.clauses) == 0 {
+		return nil
+	}
+	out := make([]Match, 0, len(sig.clauses))
+	for _, c := range sig.clauses {
+		m, ok := matchClause(sig.name, c, tools)
+		if !ok {
+			return nil
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+func matchClause(sigName string, c compiledClause, tools []indexedTool) (Match, bool) {
+	for _, t := range tools {
+		if c.tool != "" && t.name != c.tool {
+			continue
+		}
+		candidates := []indexedField{t.desc}
+		if c.param != "" {
+			candidates = t.params[c.param]
+		}
+		for _, field := range candidates {
+			if spans := findAllSpans(field.folded, c.contains, false); len(spans) > 0 {
+				return Match{
+					Harness: sigName,
+					Tool:    t.name,
+					Field:   field.label,
+					Detail:  "matched harness tool signature",
+					Excerpt: quoteFirstExcerpt(field.original, spans),
+				}, true
 			}
 		}
 	}
 	return Match{}, false
 }
 
-func matchClauses(sig compiledSignature, tools []indexedTool) (Match, bool) {
-	if len(sig.clauses) == 0 {
-		return Match{}, false
+func findAllSpans(f foldedSpan, needle string, wholeWord bool) [][2]int {
+	if needle == "" || len(f.text) < len(needle) {
+		return nil
 	}
-	matchedTools := make([]string, 0, len(sig.clauses))
-	for _, c := range sig.clauses {
-		found := ""
-		for _, t := range tools {
-			if c.tool != "" && t.name != c.tool {
-				continue
-			}
-			if c.param != "" {
-				descs := t.params[c.param]
-				matched := false
-				for _, d := range descs {
-					if strings.Contains(d, c.contains) {
-						matched = true
-						break
-					}
-				}
-				if matched {
-					found = t.name
-					break
-				}
-				continue
-			}
-			if strings.Contains(t.foldedDesc, c.contains) {
-				found = t.name
-				break
-			}
+	var spans [][2]int
+	for from := 0; from <= len(f.text)-len(needle); {
+		idx := strings.Index(f.text[from:], needle)
+		if idx < 0 {
+			break
 		}
-		if found == "" {
-			return Match{}, false
+		pos := from + idx
+		posEnd := pos + len(needle)
+		if wholeWord && !sysprompt.StandsAlone(f.text, pos, posEnd) {
+			from = pos + 1
+			continue
 		}
-		if !slices.Contains(matchedTools, found) {
-			matchedTools = append(matchedTools, found)
-		}
+		spans = append(spans, [2]int{f.from[pos], f.to[posEnd-1]})
+		from = posEnd
 	}
-	return Match{
-		Harness: sig.name,
-		Tool:    strings.Join(matchedTools, ", "),
-		Detail:  "matched harness tool signature",
-	}, true
+	return spans
 }
 
-// foldText normalizes case and collapses whitespace for substring matching.
+func quoteFirstExcerpt(original string, spans [][2]int) string {
+	sysMatches := make([]sysprompt.Match, len(spans))
+	for i, sp := range spans {
+		sysMatches[i] = sysprompt.Match{Start: sp[0], End: sp[1]}
+	}
+	quoted := sysprompt.QuoteExcerpts(original, sysMatches)
+	if len(quoted) == 0 {
+		return ""
+	}
+	return quoted[0]
+}
+
+// foldText normalizes case and collapses whitespace for substring matching
+// without allocating byte-span maps. Must produce the exact same text as
+// foldWithSpans(s).text.
 func foldText(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	inSpace := true
+	var out strings.Builder
+	out.Grow(len(s))
+	pendingSpace := false
 	for _, r := range s {
 		if unicode.IsSpace(r) {
-			if !inSpace {
-				b.WriteByte(' ')
-				inSpace = true
+			if out.Len() > 0 {
+				pendingSpace = true
 			}
 			continue
 		}
-		inSpace = false
-		b.WriteRune(unicode.ToLower(r))
-	}
-	return strings.TrimRight(b.String(), " ")
-}
-
-func containsWord(haystack, word string) bool {
-	for start := 0; start <= len(haystack)-len(word); {
-		idx := strings.Index(haystack[start:], word)
-		if idx < 0 {
-			return false
+		if pendingSpace {
+			out.WriteByte(' ')
+			pendingSpace = false
 		}
-		pos := start + idx
-		end := pos + len(word)
-		leftOK := pos == 0 || !isWordChar(lastRune(haystack[:pos]))
-		rightOK := end == len(haystack) || !isWordChar(firstRune(haystack[end:]))
-		if leftOK && rightOK {
-			return true
-		}
-		start = pos + 1
+		out.WriteRune(unicode.ToLower(r))
 	}
-	return false
+	return out.String()
 }
 
-func isWordChar(r rune) bool {
-	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-'
-}
+// foldWithSpans lowercases text and collapses whitespace runs to one space while
+// remembering the exact byte span in original that produced each folded byte.
+// Unlike sysprompt.fold, underscores are preserved so tool/env identifiers such
+// as "opencode_" and "$DSH_" remain distinct from bare words.
+func foldWithSpans(original string) foldedSpan {
+	var out strings.Builder
+	out.Grow(len(original))
+	f := foldedSpan{
+		from: make([]int, 0, len(original)),
+		to:   make([]int, 0, len(original)),
+	}
+	emit := func(r rune, from, to int) {
+		before := out.Len()
+		out.WriteRune(r)
+		for ; before < out.Len(); before++ {
+			f.from = append(f.from, from)
+			f.to = append(f.to, to)
+		}
+	}
 
-func firstRune(s string) rune {
-	r, _ := utf8.DecodeRuneInString(s)
-	return r
-}
-
-func lastRune(s string) rune {
-	r, _ := utf8.DecodeLastRuneInString(s)
-	return r
+	spaceFrom, spaceTo := -1, -1
+	for i := 0; i < len(original); {
+		r, size := utf8.DecodeRuneInString(original[i:])
+		if unicode.IsSpace(r) {
+			if out.Len() > 0 && spaceFrom < 0 {
+				spaceFrom, spaceTo = i, i+size
+			}
+			i += size
+			continue
+		}
+		if spaceFrom >= 0 {
+			emit(' ', spaceFrom, spaceTo)
+			spaceFrom = -1
+		}
+		emit(unicode.ToLower(r), i, i+size)
+		i += size
+	}
+	f.text = out.String()
+	return f
 }
 
 // PreviewResult summarizes how tools would be rewritten and checked by Engine.

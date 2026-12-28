@@ -102,7 +102,7 @@ func (d *Detector) Detect(system string) []Match {
 			}
 			start := from + i
 			end := start + len(p.normalized)
-			if p.wholeWord && !standsAlone(text.text, start, end) {
+			if p.wholeWord && !StandsAlone(text.text, start, end) {
 				from = start + 1
 				continue
 			}
@@ -127,9 +127,11 @@ func (d *Detector) Detect(system string) []Match {
 	return kept
 }
 
-// standsAlone reports whether text[start:end] is not part of a longer
-// word: a word character at an edge of the phrase must not touch another.
-func standsAlone(text string, start, end int) bool {
+// StandsAlone reports whether text[start:end] is not part of a longer word:
+// a word character at an edge of the phrase must not touch another ASCII
+// non-whitespace or Latin letter (so neither "api" nor "/opencode/" nor
+// "opencode.json" matches, while "用opencode写" still does).
+func StandsAlone(text string, start, end int) bool {
 	first, _ := utf8.DecodeRuneInString(text[start:end])
 	last, _ := utf8.DecodeLastRuneInString(text[start:end])
 	before, _ := utf8.DecodeLastRuneInString(text[:start])

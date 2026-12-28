@@ -77,6 +77,7 @@ var DefaultSignatures = []Signature{
 		Name: "OpenCode",
 		Phrases: []string{
 			"opencode_",
+			"opencode.",
 			"OPENCODE_SESSION_ID",
 			"used by opencode",
 			"anomalyco/opencode",

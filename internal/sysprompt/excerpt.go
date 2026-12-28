@@ -47,30 +47,10 @@ type excerpt struct {
 // close together share one excerpt; past maxExcerpts the rest is only
 // counted. matches are Detect's result for system.
 func Excerpts(system string, matches []Match) string {
-	if len(matches) == 0 {
+	excerpts := buildExcerpts(system, matches)
+	if len(excerpts) == 0 {
 		return ""
 	}
-	breaks := paragraphBreak.FindAllStringIndex(system, -1)
-
-	var excerpts []*excerpt
-	for _, m := range matches {
-		paragraphFrom, paragraphTo := paragraphAround(system, breaks, m)
-		from := stepBack(system, m.Start, excerptContext, paragraphFrom)
-		to := stepForward(system, m.End, excerptContext, paragraphTo)
-
-		if n := len(excerpts); n > 0 && from <= excerpts[n-1].to {
-			last := excerpts[n-1]
-			last.to = max(last.to, to)
-			last.matches = append(last.matches, m)
-			continue
-		}
-		excerpts = append(excerpts, &excerpt{
-			from: from, to: to,
-			paragraphFrom: paragraphFrom, paragraphTo: paragraphTo,
-			matches: []Match{m},
-		})
-	}
-
 	var quoted []string
 	omitted := 0
 	for i, e := range excerpts {
@@ -86,6 +66,48 @@ func Excerpts(system string, matches []Match) string {
 		text += fmt.Sprintf("\n\nand %d more", omitted)
 	}
 	return text
+}
+
+// QuoteExcerpts returns paragraph-bounded excerpts of text with matches marked
+// by >> <<. Adjacent or nearby matches share one excerpt. matches must be
+// sorted, non-overlapping byte spans within text.
+func QuoteExcerpts(text string, matches []Match) []string {
+	excerpts := buildExcerpts(text, matches)
+	if len(excerpts) == 0 {
+		return nil
+	}
+	quoted := make([]string, len(excerpts))
+	for i, e := range excerpts {
+		quoted[i] = e.quote(text)
+	}
+	return quoted
+}
+
+func buildExcerpts(text string, matches []Match) []*excerpt {
+	if len(matches) == 0 {
+		return nil
+	}
+	breaks := paragraphBreak.FindAllStringIndex(text, -1)
+
+	var excerpts []*excerpt
+	for _, m := range matches {
+		paragraphFrom, paragraphTo := paragraphAround(text, breaks, m)
+		from := stepBack(text, m.Start, excerptContext, paragraphFrom)
+		to := stepForward(text, m.End, excerptContext, paragraphTo)
+
+		if n := len(excerpts); n > 0 && from <= excerpts[n-1].to {
+			last := excerpts[n-1]
+			last.to = max(last.to, to)
+			last.matches = append(last.matches, m)
+			continue
+		}
+		excerpts = append(excerpts, &excerpt{
+			from: from, to: to,
+			paragraphFrom: paragraphFrom, paragraphTo: paragraphTo,
+			matches: []Match{m},
+		})
+	}
+	return excerpts
 }
 
 func (e *excerpt) quote(system string) string {
