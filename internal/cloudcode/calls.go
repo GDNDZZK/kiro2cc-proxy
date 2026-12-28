@@ -12,33 +12,15 @@ import (
 )
 
 // agy's generation calls name the ACP session they serve in the body:
-// "requestId": "agent/<session id>/..." or "custom_agent/<session id>/..."
-// (custom_agent/ under --agent in agy 1.5.32). Checkpoint summaries
-// ("checkpoint/<uuid>") serve none.
+// "requestId": "custom_agent/<session id>/..." under --agent in agy 1.5.32,
+// or "agent/<session id>/..." if agy silently fell back to its default agent.
+// Checkpoint summaries ("checkpoint/<uuid>") serve none.
 const (
 	generationSuffix         = "/v1internal:streamGenerateContent"
 	agentRequestPrefix       = "agent/"
 	customAgentRequestPrefix = "custom_agent/"
 	retryInfoType            = "type.googleapis.com/google.rpc.RetryInfo"
 )
-
-// defaultAgentTools are built-in tools removed by the relay's custom agent
-// profile (excludeDefaultComponents: true). Client tools always arrive prefixed
-// with "mcp_local_", so seeing any of these on an agent generation call means
-// agy silently fell back to its default agent.
-var defaultAgentTools = map[string]bool{
-	"read_file":      true,
-	"run_command":    true,
-	"write_file":     true,
-	"edit_file":      true,
-	"send_message":   true,
-	"schedule":       true,
-	"search_web":     true,
-	"ask_question":   true,
-	"generate_image": true,
-	"update_steps":   true,
-	"run_workflow":   true,
-}
 
 // CallError is a generation call that failed: Google refused it, or it
 // never reached Google.
@@ -75,33 +57,15 @@ type callKey struct{}
 // call is the generation call a request carries: the session it serves
 // and the model it names.
 type call struct {
-	session, model string
-	request        []byte
-	nativeTools    []string
+	session, model       string
+	request              []byte
+	defaultAgentFallback bool
 	// capture is set while the call is being recorded.
 	capture *pendingCapture
 }
 
-type generationToolSet struct {
-	FunctionDeclarations []struct {
-		Name string `json:"name"`
-	} `json:"functionDeclarations"`
-}
-
 func isGeneration(r *http.Request) bool {
 	return r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, generationSuffix)
-}
-
-func leakedDefaultAgentTools(toolSets []generationToolSet) []string {
-	var leaked []string
-	for _, ts := range toolSets {
-		for _, fd := range ts.FunctionDeclarations {
-			if defaultAgentTools[fd.Name] {
-				leaked = append(leaked, fd.Name)
-			}
-		}
-	}
-	return leaked
 }
 
 // withSession tags a generation call with the session it serves, leaving
@@ -117,36 +81,35 @@ func (s *Server) withSession(account string, r *http.Request) (*http.Request, er
 	var body struct {
 		RequestID string `json:"requestId"`
 		Model     string `json:"model"`
-		Request   struct {
-			Tools []generationToolSet `json:"tools"`
-		} `json:"request"`
 	}
 	if err := json.Unmarshal(raw, &body); err != nil {
 		s.log.Warn("generation call not watched: body is not JSON", "account", account, "err", err)
 		return r, nil
 	}
-	session, ok := sessionFromRequestID(body.RequestID)
+	session, defaultFallback, ok := sessionFromRequestID(body.RequestID)
 	if !ok {
 		return r, nil
 	}
 	c := call{
-		session:     session,
-		model:       body.Model,
-		request:     raw,
-		nativeTools: leakedDefaultAgentTools(body.Request.Tools),
-		capture:     s.beginCapture(account, session, body.RequestID, body.Model, raw),
+		session:              session,
+		model:                body.Model,
+		request:              raw,
+		defaultAgentFallback: defaultFallback,
+		capture:              s.beginCapture(account, session, body.RequestID, body.Model, raw),
 	}
 	return r.WithContext(context.WithValue(r.Context(), callKey{}, c)), nil
 }
 
-func sessionFromRequestID(requestID string) (string, bool) {
-	for _, prefix := range []string{customAgentRequestPrefix, agentRequestPrefix} {
-		if afterPrefix, ok := strings.CutPrefix(requestID, prefix); ok {
-			session, rest, hasSlash := strings.Cut(afterPrefix, "/")
-			return session, hasSlash && session != "" && rest != ""
-		}
+func sessionFromRequestID(requestID string) (session string, defaultFallback bool, ok bool) {
+	if afterPrefix, matched := strings.CutPrefix(requestID, customAgentRequestPrefix); matched {
+		s, rest, hasSlash := strings.Cut(afterPrefix, "/")
+		return s, false, hasSlash && s != "" && rest != ""
 	}
-	return "", false
+	if afterPrefix, matched := strings.CutPrefix(requestID, agentRequestPrefix); matched {
+		s, rest, hasSlash := strings.Cut(afterPrefix, "/")
+		return s, true, hasSlash && s != "" && rest != ""
+	}
+	return "", false, false
 }
 
 func callOf(r *http.Request) call {

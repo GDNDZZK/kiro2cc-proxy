@@ -63,10 +63,16 @@ func TestUpstreamPromptsAreDesensitized(t *testing.T) {
 	if !strings.Contains(fm, "excludeDefaultComponents: true\n") {
 		t.Errorf("profile frontmatter missing excludeDefaultComponents:\n%s", fm)
 	}
+	if !strings.Contains(fm, "tools:\n  - read_file\n  - run_command\n  - manage_task\n") {
+		t.Errorf("profile frontmatter missing stock built-in tools list:\n%s", fm)
+	}
+	if !strings.Contains(fm, "hooks:\n  - deny-builtin-tools\n") {
+		t.Errorf("profile frontmatter missing deny-builtin-tools hook:\n%s", fm)
+	}
 	if strings.Contains(fm, "mcpServers:") {
 		t.Errorf("profile frontmatter must omit mcpServers so _meta.antigravity.eagerMcpServers applies:\n%s", fm)
 	}
-	for _, want := range []string{"<history>", "manage_task", "list_resources", "read_resource", "<ADDITIONAL_METADATA>", "parallel"} {
+	for _, want := range []string{"<history>", "mcp_local_", "<ADDITIONAL_METADATA>", "parallel"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("tool profile body missing %q:\n%s", want, body)
 		}
@@ -74,13 +80,19 @@ func TestUpstreamPromptsAreDesensitized(t *testing.T) {
 	if strings.Contains(body, "<intro>") {
 		t.Errorf("static profile should not unconditionally interpret <intro>:\n%s", body)
 	}
-	for _, forbidden := range []string{"client", "mcp", "alpha_tool", "beta_tool", "agy", "antigravity", "relay"} {
+	for _, forbidden := range []string{"client", "alpha_tool", "beta_tool", "agy", "antigravity", "relay"} {
 		if strings.Contains(strings.ToLower(body), forbidden) {
 			t.Errorf("tool profile body leaks %q:\n%s", forbidden, body)
 		}
 	}
 
-	_, idleBody := splitBody(IdleProfile().Content)
+	idleFM, idleBody := splitBody(IdleProfile().Content)
+	if !strings.Contains(idleFM, "tools:\n  - read_file\n  - run_command\n  - manage_task\n") {
+		t.Errorf("idle profile frontmatter missing stock built-in tools list:\n%s", idleFM)
+	}
+	if !strings.Contains(idleFM, "hooks:\n  - deny-builtin-tools\n") {
+		t.Errorf("idle profile frontmatter missing deny-builtin-tools hook:\n%s", idleFM)
+	}
 	if !strings.Contains(idleBody, "answer directly in text") {
 		t.Errorf("idle profile body missing text-only guidance:\n%s", idleBody)
 	}

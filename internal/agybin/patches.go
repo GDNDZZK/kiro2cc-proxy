@@ -27,6 +27,9 @@ const (
 	oneHarnessStepUserInput  int8 = 0x0e
 	oneHarnessStepCheckpoint int8 = 0x17
 
+	// Protobuf CustomizationScope value for CUSTOMIZATION_SCOPE_ORG_REQUIRED.
+	customizationScopeOrgRequired int8 = 6
+
 	overrideScanWindow          = 96
 	epilogueScanWindow          = 64
 	truncRetScanWindow          = 32
@@ -74,6 +77,8 @@ const (
 	fnSendRecoveryMessage             = "cortex.(*CascadeManager).sendRecoveryMessage"
 	fnFmtSprintf                      = "fmt.Sprintf"
 	fnMessagesClientSend              = "messages.(*Client).Send"
+	fnJSONHookIsFailClosed            = "jsonhook.(*Caller).IsFailClosed"
+	fnJSONHookCallHook                = "jsonhook.(*Caller).CallHook"
 )
 
 // x86-64 integer register numbers used by structural matchers and ABI checks.
@@ -308,6 +313,26 @@ var patches = []patch{
 		name: "no-recovery-message",
 		sites: []site{
 			{function: fnSendRecoveryMessage, locate: locateSendRecoveryMessage},
+		},
+	},
+	{
+		// Enforce fail-closed semantics on PreToolUse JSON hooks even when loaded
+		// from local config rather than an org-required customization scope.
+		// Without this, ordinary user hooks fail open on non-zero exit codes,
+		// spawn/timeout errors, or malformed JSON output, allowing built-in tools to run.
+		//
+		// Two sites work together:
+		//   1. jsonhook.(*Caller).IsFailClosed -> always return true so
+		//      components.(*JSONHookLoader).Load registers the provider hook
+		//      without pretoolhooks.WithFailOpen().
+		//   2. jsonhook.(*Caller).CallHook -> NOP the branch skipping `edx = 1`
+		//      in the PreToolUse fail-closed check (`h.FailClosed || h.Scope == 6`)
+		//      so non-zero hook exits and malformed JSON outputs return an error
+		//      instead of being logged and swallowed before reaching the provider hook.
+		name: "hook-fail-closed",
+		sites: []site{
+			{function: fnJSONHookIsFailClosed, locate: locateReturnTrue},
+			{function: fnJSONHookCallHook, locate: locateCallHookPreToolFailClosed},
 		},
 	},
 }
@@ -903,4 +928,60 @@ func matchSendRecoveryMessage(body []byte, sprintfCalls, sendCalls []int) []func
 		copy(body, retZeroX64)
 		return nil
 	}}
+}
+
+func locateCallHookPreToolFailClosed(_ *image, fn function) ([]func() error, error) {
+	return matchCallHookPreToolFailClosed(fn.body), nil
+}
+
+// matchCallHookPreToolFailClosed locates the inline PreToolUse fail-closed
+// expression inside jsonhook.(*Caller).CallHook:
+//
+//	je   checkScope           ; skip if !h.FailClosed
+//	mov  r32, 1               ; failClosed = true
+//	jmp  merge
+//
+// checkScope:
+//
+//	cmp  dword ptr [rsp+...], 6  ; h.CustomizationScope == ORG_REQUIRED
+//	sete r8                      ; matching r32
+//	jmp  merge
+//
+// NOPing the JE forces failClosed = true for every PreToolUse hook invocation.
+func matchCallHookPreToolFailClosed(body []byte) []func() error {
+	var hits []func() error
+	for at := 0; at < len(body); at++ {
+		je, ok := decodeJcc(body, at, ccE)
+		if !ok {
+			continue
+		}
+		reg, imm, movSize, ok := decodeMovR32Imm32(body, at+je.size)
+		if !ok || imm != 1 {
+			continue
+		}
+		trueJmp, ok := decodeJmp(body, at+je.size+movSize)
+		if !ok || je.target != at+je.size+movSize+trueJmp.size {
+			continue
+		}
+
+		scopeImm, cmpSize, ok := decodeCmpStack32Imm8(body, je.target)
+		if !ok || scopeImm != customizationScopeOrgRequired {
+			continue
+		}
+		setReg, setSize, ok := decodeSetccR8(body, je.target+cmpSize, ccE)
+		if !ok || setReg != reg {
+			continue
+		}
+		scopeJmp, ok := decodeJmp(body, je.target+cmpSize+setSize)
+		if !ok || scopeJmp.target != trueJmp.target {
+			continue
+		}
+
+		b := je
+		hits = append(hits, func() error {
+			nopFill(body[b.at : b.at+b.size])
+			return nil
+		})
+	}
+	return hits
 }

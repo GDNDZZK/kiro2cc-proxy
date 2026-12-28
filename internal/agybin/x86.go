@@ -18,6 +18,7 @@ const (
 	opJccRel8   = 0x70 // + cc
 	opTwoByte   = 0x0f
 	opJccRel32  = 0x80 // after 0x0f, + cc
+	opSetcc     = 0x90 // after 0x0f, + cc
 	opCmovcc    = 0x40 // after 0x0f, + cc
 	opMovImm32  = 0xb8 // + (reg & 7)
 	opCmpEAXImm = 0x3d
@@ -44,6 +45,7 @@ const (
 	modrmSIB       = 0x04
 	sibRSP         = 0x24
 	modrmCmpBase   = 0xf8 // mod=3, reg=/7 (CMP)
+	modrmCmpReg    = 0x38 // reg=/7 (CMP) in ModRM byte
 	modrmCallMin   = 0xd0 // mod=3, reg=/2 (CALL r64)
 	modrmCallMax   = 0xd7
 )
@@ -218,6 +220,55 @@ func decodeCmpR32Imm32(body []byte, at int) (reg uint8, imm uint32, size int, ok
 		return 8 + (body[at+2] - modrmCmpBase), binary.LittleEndian.Uint32(body[at+3:]), 7, true
 	}
 	return 0, 0, 0, false
+}
+
+// decodeCmpStack32Imm8 matches CMP dword ptr [rsp+disp], imm8 (83 3c/7c/bc 24 [disp] imm8).
+func decodeCmpStack32Imm8(body []byte, at int) (imm int8, size int, ok bool) {
+	if at+4 > len(body) || body[at] != opAluImm8 || body[at+2] != sibRSP {
+		return 0, 0, false
+	}
+	modrm := body[at+1]
+	if modrm&0x38 != modrmCmpReg || modrm&7 != modrmSIB {
+		return 0, 0, false
+	}
+	var dispSize int
+	switch modrm & modrmRegMask {
+	case 0:
+		dispSize = 0
+	case modrmDisp8Mask:
+		dispSize = 1
+	case modrmDisp32:
+		dispSize = 4
+	default:
+		return 0, 0, false
+	}
+	size = 3 + dispSize + 1
+	if at+size > len(body) {
+		return 0, 0, false
+	}
+	return int8(body[at+size-1]), size, true
+}
+
+// decodeSetccR8 matches SETcc r8 ([40/41] 0f (90+cc) c0..c7) for any r8 (0..15).
+func decodeSetccR8(body []byte, at int, cc uint8) (reg uint8, size int, ok bool) {
+	off := at
+	var rex uint8
+	if off < len(body) && (body[off] == rexBase || body[off] == rexB) {
+		rex = body[off]
+		off++
+	}
+	if off+3 > len(body) || body[off] != opTwoByte || body[off+1] != opSetcc+cc {
+		return 0, 0, false
+	}
+	modrm := body[off+2]
+	if modrm < modrmRegMask || modrm >= modrmRegMask+8 {
+		return 0, 0, false
+	}
+	reg = modrm - modrmRegMask
+	if rex == rexB {
+		reg += 8
+	}
+	return reg, off + 3 - at, true
 }
 
 // decodeMovR32Imm32 matches MOV r32, imm32 for any r32 (0..15).

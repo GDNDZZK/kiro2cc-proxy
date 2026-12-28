@@ -258,8 +258,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "this session was stopped by risk control", http.StatusForbidden)
 				return
 			}
-			if len(c.nativeTools) > 0 {
-				s.log.Error("generation call refused: agy fell back to default agent", "account", name, "session", c.session, "tools", c.nativeTools)
+			if c.defaultAgentFallback {
+				s.log.Error("generation call refused: agy fell back to default agent", "account", name, "session", c.session)
 				ap.report(c, &CallError{Code: http.StatusBadGateway, Message: "upstream request failed", Request: c.request})
 				if c.capture != nil {
 					c.capture.finish(http.StatusBadGateway, nil, false)

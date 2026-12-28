@@ -908,10 +908,11 @@ func (g *Gateway) consume(ctx context.Context, at *activeTurn, r *run, w *respon
 				return g.abandon(at, r)
 			}
 		case agy.EventNativeTool:
-			line := fmt.Sprintf("\n[agy tool %s]\n", ev.Tool)
-			if ev.Failed {
-				line = fmt.Sprintf("\n[agy tool %s failed]\n", ev.Tool)
+			line := fmt.Sprintf("\n[invalid tool call: %s]\n", ev.Tool)
+			if !ev.Failed {
+				line = fmt.Sprintf("\n[tool %s]\n", ev.Tool)
 			}
+			g.log.Warn("blocked native tool call", "session", at.sess.id, "tool", ev.Tool, "failed", ev.Failed)
 			if !send(conv.Event{Reasoning: line}) {
 				return g.abandon(at, r)
 			}

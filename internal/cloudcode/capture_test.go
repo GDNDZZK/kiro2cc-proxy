@@ -75,7 +75,7 @@ func TestCaptureKeepsARequestAndItsResponse(t *testing.T) {
 		Save:          saved.save,
 	})
 
-	w := postGeneration(s, "agent/S1/1794581074285/uuid/7")
+	w := postGeneration(s, "custom_agent/S1/1794581074285/uuid/7")
 	if w.Body.String() != sseReply {
 		t.Fatalf("agy got %q", w.Body.String())
 	}
@@ -86,7 +86,7 @@ func TestCaptureKeepsARequestAndItsResponse(t *testing.T) {
 	if got.Tag != "main|S1" || got.Session != "S1" || got.Account != "main" || got.Seq != 7 || got.Model != "m" || got.Status != http.StatusOK {
 		t.Fatalf("captured = %+v", got)
 	}
-	if string(got.Response) != sseReply || got.ResponseTruncated || !strings.Contains(string(got.Request), `"requestId": "agent/S1/`) {
+	if string(got.Response) != sseReply || got.ResponseTruncated || !strings.Contains(string(got.Request), `"requestId": "custom_agent/S1/`) {
 		t.Fatalf("bodies: request %q, response %q, truncated %v", got.Request, got.Response, got.ResponseTruncated)
 	}
 	if encodings[0] != "gzip" {
@@ -100,7 +100,7 @@ func TestCaptureCutsAResponseAtTheLimit(t *testing.T) {
 	var saved savedCalls
 	s.SetCapture(&Capture{ResponseLimit: 10, Begin: func(string, string) string { return "t" }, Save: saved.save})
 
-	w := postGeneration(s, "agent/S1/1/x/1")
+	w := postGeneration(s, "custom_agent/S1/1/x/1")
 	if w.Body.String() != sseReply {
 		t.Fatalf("agy got a cut response: %q", w.Body.String())
 	}
@@ -116,7 +116,7 @@ func TestCaptureKeepsRefusals(t *testing.T) {
 	var saved savedCalls
 	s.SetCapture(&Capture{ResponseLimit: 1 << 20, Begin: func(string, string) string { return "t" }, Save: saved.save})
 
-	postGeneration(s, "agent/S1/1/x/1")
+	postGeneration(s, "custom_agent/S1/1/x/1")
 	if got := saved.calls[0]; got.Status != http.StatusTooManyRequests || string(got.Response) != capacityRefusal {
 		t.Fatalf("captured = %d %q", got.Status, got.Response)
 	}
@@ -126,12 +126,12 @@ func TestCaptureSkipsCallsWithoutASessionAndWhileOff(t *testing.T) {
 	var encodings []string
 	s := captureServer(sseReply, http.StatusOK, &encodings)
 	var saved savedCalls
-	postGeneration(s, "agent/S1/1/x/1")
+	postGeneration(s, "custom_agent/S1/1/x/1")
 
 	s.SetCapture(&Capture{ResponseLimit: 1 << 20, Begin: func(string, string) string { return "t" }, Save: saved.save})
 	postGeneration(s, "checkpoint/19a9b874")
 	s.SetCapture(nil)
-	postGeneration(s, "agent/S1/1/x/2")
+	postGeneration(s, "custom_agent/S1/1/x/2")
 
 	if len(saved.calls) != 0 {
 		t.Fatalf("saved %+v", saved.calls)
@@ -175,7 +175,7 @@ func TestCaptureDecodesGzippedResponseWhilePassingRawBytesToAgy(t *testing.T) {
 		Save:          saved.save,
 	})
 
-	w := postGeneration(s, "agent/S1/1/x/1")
+	w := postGeneration(s, "custom_agent/S1/1/x/1")
 	if !bytes.Equal(w.Body.Bytes(), compressed) {
 		t.Fatalf("agy did not receive untouched gzip bytes: got %d bytes, want %d", w.Body.Len(), len(compressed))
 	}
@@ -191,7 +191,7 @@ func TestCaptureDecodesGzippedResponseWhilePassingRawBytesToAgy(t *testing.T) {
 
 	// Truncation applies to decoded plaintext while agy still receives the full gzip stream.
 	s.SetCapture(&Capture{ResponseLimit: 10, Begin: func(string, string) string { return "t" }, Save: saved.save})
-	w2 := postGeneration(s, "agent/S1/1/x/2")
+	w2 := postGeneration(s, "custom_agent/S1/1/x/2")
 	if !bytes.Equal(w2.Body.Bytes(), compressed) {
 		t.Fatal("agy did not receive full gzip stream when capture truncates")
 	}

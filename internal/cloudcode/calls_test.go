@@ -53,7 +53,7 @@ func generationRequest(t *testing.T, requestID string) (*http.Request, []byte) {
 func TestGenerationCallsAreTaggedWithTheirSession(t *testing.T) {
 	r, body := generationRequest(t, "agent/5ba84978-7516-4183-bc0e-5075438a7364/1794581074285/a5cb3a84-1b53-40fd-b04d-e6f1f0682a08/1")
 	got := callOf(r)
-	if got.session != "5ba84978-7516-4183-bc0e-5075438a7364" || got.model != "claude-sonnet-4-6" || got.capture != nil || !bytes.Equal(got.request, body) {
+	if got.session != "5ba84978-7516-4183-bc0e-5075438a7364" || !got.defaultAgentFallback || got.model != "claude-sonnet-4-6" || got.capture != nil || !bytes.Equal(got.request, body) {
 		t.Fatalf("call = %+v", got)
 	}
 	if sent, _ := io.ReadAll(r.Body); !bytes.Equal(sent, body) {
@@ -61,7 +61,7 @@ func TestGenerationCallsAreTaggedWithTheirSession(t *testing.T) {
 	}
 
 	custom, _ := generationRequest(t, "custom_agent/a0f08790-ae7d-4b92-8266-0817ad3d2089/1798289271273/13c84e3f-2ccd-490f-9a21-bf79911480a6/1")
-	if got := callOf(custom); got.session != "a0f08790-ae7d-4b92-8266-0817ad3d2089" {
+	if got := callOf(custom); got.session != "a0f08790-ae7d-4b92-8266-0817ad3d2089" || got.defaultAgentFallback {
 		t.Fatalf("custom_agent call = %+v", got)
 	}
 
@@ -185,13 +185,13 @@ func TestStoppedSessionsCallsDoNotGoUpstream(t *testing.T) {
 		s.ServeHTTP(w, r)
 		return w.Code
 	}
-	if code := post("agent/S1/1/x/1"); code != http.StatusTooManyRequests {
+	if code := post("custom_agent/S1/1/x/1"); code != http.StatusTooManyRequests {
 		t.Fatalf("first call of S1 = %d, want Google's 429", code)
 	}
-	if code := post("agent/S1/1/x/2"); code != http.StatusForbidden || sent != 1 {
+	if code := post("custom_agent/S1/1/x/2"); code != http.StatusForbidden || sent != 1 {
 		t.Fatalf("call of the stopped session = %d after %d upstream calls", code, sent)
 	}
-	if code := post("agent/S2/1/x/1"); code != http.StatusOK || sent != 2 {
+	if code := post("custom_agent/S2/1/x/1"); code != http.StatusOK || sent != 2 {
 		t.Fatalf("call of another session = %d after %d upstream calls", code, sent)
 	}
 }
@@ -258,22 +258,22 @@ func TestDefaultAgentFallbackCallIsRefusedBeforeUpstream(t *testing.T) {
 		return w.Code
 	}
 
-	// Custom agent profile: only mcp_local_* and the 3 non-excluded built-ins.
-	okBody := `{"requestId":"agent/S1/1/x/1","model":"m","request":{"tools":[{"functionDeclarations":[{"name":"mcp_local_run_command"},{"name":"list_resources"},{"name":"read_resource"},{"name":"manage_task"}]}]}}`
+	// Custom agent profile: carries both stock built-in tool declarations and mcp_local_*.
+	okBody := `{"requestId":"custom_agent/S1/1/x/1","model":"m","request":{"tools":[{"functionDeclarations":[{"name":"read_file"},{"name":"run_command"},{"name":"manage_task"},{"name":"mcp_local_run_command"},{"name":"list_resources"},{"name":"read_resource"}]}]}}`
 	if code := post(okBody); code != http.StatusOK || sent != 1 {
 		t.Fatalf("custom profile call = %d after %d upstream calls, want 200 and 1", code, sent)
 	}
 
-	// Default agent fallback: carries agy's excluded native tools (read_file, run_command, ...).
-	leakedBody := `{"requestId":"agent/S2/1/x/1","model":"m","request":{"tools":[{"functionDeclarations":[{"name":"read_file"},{"name":"run_command"},{"name":"manage_task"}]}]}}`
-	if code := post(leakedBody); code != http.StatusBadGateway || sent != 1 {
+	// Default agent fallback: uses the "agent/" requestId prefix instead of "custom_agent/".
+	fallbackBody := `{"requestId":"agent/S2/1/x/1","model":"m","request":{"tools":[{"functionDeclarations":[{"name":"read_file"},{"name":"run_command"},{"name":"manage_task"}]}]}}`
+	if code := post(fallbackBody); code != http.StatusBadGateway || sent != 1 {
 		t.Fatalf("default-agent call = %d after %d upstream calls, want 502 and 1", code, sent)
 	}
 	if len(reports) != 2 || reports[1].session != "S2" || reports[1].err == nil || reports[1].err.Code != http.StatusBadGateway {
 		t.Fatalf("reports = %+v, want S2 502 CallError", reports)
 	}
 
-	// Non-agent (checkpoint) calls are not rejected even if tools were present.
+	// Non-agent (checkpoint) calls are not rejected.
 	checkpointBody := `{"requestId":"checkpoint/1","model":"m","request":{"tools":[{"functionDeclarations":[{"name":"read_file"}]}]}}`
 	if code := post(checkpointBody); code != http.StatusOK || sent != 2 {
 		t.Fatalf("checkpoint call = %d after %d upstream calls, want 200 and 2", code, sent)

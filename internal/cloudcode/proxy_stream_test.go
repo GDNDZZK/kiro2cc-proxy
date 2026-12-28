@@ -152,7 +152,7 @@ func TestCancelledRequestBeforeHeadersDoesNotReportBadGateway(t *testing.T) {
 		},
 	})
 
-	body := `{"requestId": "agent/S1/1/x/1", "model": "m", "request": {"contents": []}}`
+	body := `{"requestId": "custom_agent/S1/1/x/1", "model": "m", "request": {"contents": []}}`
 
 	// 1. Client cancels before upstream writes response headers: must not
 	// report a 502 model-call failure or save a bogus 502 capture.

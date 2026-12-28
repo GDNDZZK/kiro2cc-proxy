@@ -112,6 +112,16 @@ func TestOriginalSnippetsMatch(t *testing.T) {
 			body:   "49 3b 66 10 76 3c 55 48 89 e5 48 83 ec 10 48 89 44 24 20 e8 48 00 00 00 90 48 83 fb 06 7c 1f 8b 08 0f b7 50 04 48 c1 e2 20 48 09 d1 48 ba 69 6d 61 67 65 2f 00 00 48 39 ca 0f 94 c0 eb 02 31 c0 c9 c3",
 			locate: locateReturnTrue,
 		},
+		{
+			name:   "hook-fail-closed-query",
+			body:   "49 3b 66 10 0f 86 91 00 00 00 55 48 89 e5 b8 01 00 00 00 c9 c3",
+			locate: locateReturnTrue,
+		},
+		{
+			name:   "hook-fail-closed-call",
+			body:   "80 bc 24 01 01 00 00 00 74 07 ba 01 00 00 00 eb 0f 83 bc 24 dc 00 00 00 06 0f 94 c2 eb 02 31 d2 88 54 24 5d",
+			locate: locateCallHookPreToolFailClosed,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -396,6 +406,54 @@ func TestMatchSendRecoveryMessage(t *testing.T) {
 		body := hexBytes(t, prologue+sprintf1+sprintf2+sendCall+tail)
 		if hits := matchSendRecoveryMessage(body, []int{sprintf1At, sprintf2At}, []int{sendAt}); len(hits) != 0 {
 			t.Fatalf("got %d matches when je lands before mov eax,1, want 0", len(hits))
+		}
+	})
+}
+
+func TestMatchCallHookPreToolFailClosed(t *testing.T) {
+	// Exact snippet from agy 1.5.32 jsonhook.(*Caller).CallHook:
+	//   cmpb $0, 0x101(%rsp); je +7; mov $1, %edx; jmp +0xf;
+	//   cmpl $6, 0xdc(%rsp); sete %dl; jmp +2; xor %edx, %edx; mov %dl, 0x5d(%rsp)
+	exact := hexBytes(t,
+		"80 bc 24 01 01 00 00 00 "+ // 0x00: cmpb $0, 0x101(%rsp)
+			"74 07 "+ // 0x08: je -> 0x11
+			"ba 01 00 00 00 "+ // 0x0a: mov $1, %edx
+			"eb 0f "+ // 0x0f: jmp -> 0x20
+			"83 bc 24 dc 00 00 00 06 "+ // 0x11: cmpl $6, 0xdc(%rsp)
+			"0f 94 c2 "+ // 0x19: sete %dl
+			"eb 02 "+ // 0x1c: jmp -> 0x20
+			"31 d2 "+ // 0x1e: xor %edx, %edx
+			"88 54 24 5d", // 0x20: mov %dl, 0x5d(%rsp)
+	)
+	hits := matchCallHookPreToolFailClosed(exact)
+	if len(hits) != 1 {
+		t.Fatalf("got %d matches, want 1", len(hits))
+	}
+	if err := hits[0](); err != nil {
+		t.Fatalf("rewrite error: %v", err)
+	}
+	if exact[0x08] != opNOP || exact[0x09] != opNOP {
+		t.Fatalf("rewritten je = % x, want 90 90", exact[0x08:0x0a])
+	}
+
+	t.Run("rejects_wrong_scope_constant", func(t *testing.T) {
+		body := hexBytes(t, "74 07 ba 01 00 00 00 eb 0f 83 bc 24 dc 00 00 00 05 0f 94 c2 eb 02 31 d2")
+		if got := matchCallHookPreToolFailClosed(body); len(got) != 0 {
+			t.Fatalf("got %d matches for scope 5, want 0", len(got))
+		}
+	})
+
+	t.Run("rejects_mismatched_sete_register", func(t *testing.T) {
+		body := hexBytes(t, "74 07 ba 01 00 00 00 eb 0f 83 bc 24 dc 00 00 00 06 0f 94 c0 eb 02 31 d2")
+		if got := matchCallHookPreToolFailClosed(body); len(got) != 0 {
+			t.Fatalf("got %d matches for al!=edx, want 0", len(got))
+		}
+	})
+
+	t.Run("rejects_mismatched_merge_target", func(t *testing.T) {
+		body := hexBytes(t, "74 07 ba 01 00 00 00 eb 0d 83 bc 24 dc 00 00 00 06 0f 94 c2 eb 02 31 d2")
+		if got := matchCallHookPreToolFailClosed(body); len(got) != 0 {
+			t.Fatalf("got %d matches for mismatched merge targets, want 0", len(got))
 		}
 	})
 }

@@ -179,7 +179,7 @@ func TestHTTP2GoAwayRetriesRequestsWithBody(t *testing.T) {
 		{
 			name:     "streamGenerateContent",
 			path:     "/v1internal:streamGenerateContent",
-			reqBody:  `{"requestId":"agent/S1/1/x/1","model":"gemini-3.8-flash","request":{"contents":[{"parts":[{"text":"hi"}]}]}}`,
+			reqBody:  `{"requestId":"custom_agent/S1/1/x/1","model":"gemini-3.8-flash","request":{"contents":[{"parts":[{"text":"hi"}]}]}}`,
 			respBody: sseReply,
 			genCall:  true,
 		},
