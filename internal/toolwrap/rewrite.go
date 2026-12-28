@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"agyrelay/internal/conv"
 )
@@ -184,6 +185,7 @@ func (e *Engine) Rewrite(tools []conv.ToolSpec) *Plan {
 		toUpstream: map[string]*toolMapping{},
 		toClient:   map[string]*toolMapping{},
 	}
+	allocatedByDesired := map[string][]string{}
 
 	for _, i := range order {
 		it := items[i]
@@ -212,6 +214,7 @@ func (e *Engine) Rewrite(tools []conv.ToolSpec) *Plan {
 		}
 
 		upName := allocateName(it.matched.raw.Name, usedNames)
+		allocatedByDesired[it.matched.raw.Name] = append(allocatedByDesired[it.matched.raw.Name], upName)
 		desc := renderDescription(it.matched.raw.Description, it.tool.Description, it.matched.extracts)
 		p.Upstream[i] = conv.ToolSpec{
 			Name:        upName,
@@ -232,6 +235,26 @@ func (e *Engine) Rewrite(tools []conv.ToolSpec) *Plan {
 			RuleID:       it.matched.raw.ID,
 			Harness:      it.matched.raw.Harness,
 			Status:       "wrapped",
+		}
+	}
+
+	// Pass 3: if any wrapped tool's desired alias collided (e.g. fs_read ->
+	// fs_read_2 because of a passthrough tool named fs_read), update cross-tool
+	// references inside wrapped descriptions and parameter descriptions so
+	// instructions never point the model at an unrelated tool.
+	aliasRemaps := map[string]string{}
+	for desired, names := range allocatedByDesired {
+		if len(names) == 1 && names[0] != desired {
+			aliasRemaps[desired] = names[0]
+		}
+	}
+	if len(aliasRemaps) > 0 {
+		for i, st := range p.Statuses {
+			if st.Status != "wrapped" {
+				continue
+			}
+			p.Upstream[i].Description = truncateUTF8(replaceIdentifiers(p.Upstream[i].Description, aliasRemaps), maxRenderedDescBytes)
+			p.Upstream[i].Parameters = remapSchemaDescriptions(p.Upstream[i].Parameters, aliasRemaps)
 		}
 	}
 
@@ -425,10 +448,118 @@ func renderDescription(tmpl, origDesc string, extracts []compiledExtract) string
 		replArgs = append(replArgs, "{{"+ext.spec.Placeholder+"}}", val)
 	}
 	out := strings.TrimSpace(strings.NewReplacer(replArgs...).Replace(tmpl))
-	if len(out) > maxRenderedDescBytes {
-		out = out[:maxRenderedDescBytes]
+	return truncateUTF8(out, maxRenderedDescBytes)
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
 	}
-	return out
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+// replaceIdentifiers performs a single-pass identifier-boundary replacement
+// for ASCII identifiers ([A-Za-z0-9_]+) present in remaps.
+func replaceIdentifiers(s string, remaps map[string]string) string {
+	var b strings.Builder
+	changed := false
+	i := 0
+	for i < len(s) {
+		if !isASCIIIdent(s[i]) {
+			if changed {
+				b.WriteByte(s[i])
+			}
+			i++
+			continue
+		}
+		start := i
+		for i < len(s) && isASCIIIdent(s[i]) {
+			i++
+		}
+		tok := s[start:i]
+		if repl, ok := remaps[tok]; ok {
+			if !changed {
+				b.Grow(len(s) + 16)
+				b.WriteString(s[:start])
+				changed = true
+			}
+			b.WriteString(repl)
+			continue
+		}
+		if changed {
+			b.WriteString(tok)
+		}
+	}
+	if !changed {
+		return s
+	}
+	return b.String()
+}
+
+func isASCIIIdent(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+func remapSchemaDescriptions(raw json.RawMessage, remaps map[string]string) json.RawMessage {
+	if len(raw) == 0 || len(remaps) == 0 {
+		return raw
+	}
+	mightMatch := false
+	for k := range remaps {
+		if bytes.Contains(raw, []byte(k)) {
+			mightMatch = true
+			break
+		}
+	}
+	if !mightMatch {
+		return raw
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var root any
+	if err := dec.Decode(&root); err != nil {
+		return raw
+	}
+	if !remapDescriptionsNode(root, remaps) {
+		return raw
+	}
+	encoded, err := json.Marshal(root)
+	if err != nil {
+		return raw
+	}
+	return encoded
+}
+
+func remapDescriptionsNode(node any, remaps map[string]string) bool {
+	changed := false
+	switch v := node.(type) {
+	case map[string]any:
+		for k, child := range v {
+			if k == "description" {
+				if s, ok := child.(string); ok {
+					if ns := replaceIdentifiers(s, remaps); ns != s {
+						v[k] = ns
+						changed = true
+					}
+				}
+				continue
+			}
+			if remapDescriptionsNode(child, remaps) {
+				changed = true
+			}
+		}
+	case []any:
+		for _, elem := range v {
+			if remapDescriptionsNode(elem, remaps) {
+				changed = true
+			}
+		}
+	}
+	return changed
 }
 
 func rewriteSchema(schema map[string]any, absent bool, specs map[string]ParamSpec) (json.RawMessage, map[string]*paramMapping, map[string]*paramMapping, error) {

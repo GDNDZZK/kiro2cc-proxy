@@ -2,8 +2,12 @@ package toolwrap
 
 import (
 	"encoding/json"
+	"os"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"agyrelay/internal/conv"
 )
@@ -532,5 +536,187 @@ func TestAuditRegressionSuite(t *testing.T) {
 	}
 	if !resTask.Refused {
 		t.Fatalf("OpenCode. with trailing period was not caught by Stage 2: %+v", resTask)
+	}
+}
+
+func TestAuthenticToolRefsAndReviewRegressions(t *testing.T) {
+	raw, err := os.ReadFile("../admin/static/tool_refs.json")
+	if err != nil {
+		t.Fatalf("read tool_refs.json: %v", err)
+	}
+	var refs map[string]conv.ToolSpec
+	if err := json.Unmarshal(raw, &refs); err != nil {
+		t.Fatalf("unmarshal tool_refs.json: %v", err)
+	}
+	if len(refs) != len(DefaultWrappers) {
+		t.Fatalf("tool_refs count = %d, want %d", len(refs), len(DefaultWrappers))
+	}
+
+	engine := New(DefaultWrappers, true, DefaultSignatures, true)
+
+	// 1. Every authentic reference wraps individually to its exact rule with zero refusals.
+	ids := make([]string, 0, len(refs))
+	for id := range refs {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		res := engine.Preview([]conv.ToolSpec{refs[id]})
+		if res.Refused {
+			t.Errorf("ref %s refused: %s", id, res.RefusalMsg)
+			continue
+		}
+		if len(res.Statuses) != 1 || res.Statuses[0].Status != "wrapped" || res.Statuses[0].RuleID != id {
+			t.Errorf("ref %s status = %+v, want wrapped/%s", id, res.Statuses, id)
+		}
+	}
+
+	// 2. Realistic per-harness cohorts wrap with zero collisions or refusals.
+	cohorts := map[string][]string{}
+	for _, id := range ids {
+		switch {
+		case strings.HasPrefix(id, "pi/"):
+			cohorts["pi"] = append(cohorts["pi"], id)
+		case strings.HasPrefix(id, "opencode-v1/"):
+			cohorts["opencode-v1"] = append(cohorts["opencode-v1"], id)
+		case strings.HasPrefix(id, "opencode-v2/"):
+			cohorts["opencode-v2"] = append(cohorts["opencode-v2"], id)
+		case strings.HasPrefix(id, "dsh/"):
+			if id != "dsh/bash_persistent" && id != "dsh/pwsh_persistent" {
+				cohorts["dsh-fresh"] = append(cohorts["dsh-fresh"], id)
+			}
+			if id != "dsh/bash" && id != "dsh/pwsh" {
+				cohorts["dsh-persistent"] = append(cohorts["dsh-persistent"], id)
+			}
+		}
+	}
+	for name, memberIDs := range cohorts {
+		specs := make([]conv.ToolSpec, 0, len(memberIDs))
+		for _, id := range memberIDs {
+			specs = append(specs, refs[id])
+		}
+		res := engine.Preview(specs)
+		if res.Refused || len(res.Incomplete) != 0 {
+			t.Errorf("cohort %s refused=%v incomplete=%+v msg=%s", name, res.Refused, res.Incomplete, res.RefusalMsg)
+		}
+		for i, st := range res.Statuses {
+			if st.Status != "wrapped" || st.RuleID != memberIDs[i] {
+				t.Errorf("cohort %s[%d] = %+v, want wrapped/%s", name, i, st, memberIDs[i])
+			}
+		}
+	}
+
+	// 3. H1: Cross-tool references inside both tool descriptions and parameter
+	// descriptions update when a companion alias collides with a custom tool.
+	customFSRead := conv.ToolSpec{
+		Name:        "fs_read",
+		Description: "Read a record from internal storage.",
+		Parameters:  json.RawMessage(`{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]}`),
+	}
+	resOC := engine.Preview([]conv.ToolSpec{customFSRead, refs["opencode-v1/read"], refs["opencode-v1/write"]})
+	if resOC.Refused {
+		t.Fatalf("collision preview refused: %s", resOC.RefusalMsg)
+	}
+	if resOC.Upstream[1].Name != "fs_read_2" {
+		t.Fatalf("opencode-v1/read name = %q, want fs_read_2", resOC.Upstream[1].Name)
+	}
+	writeDesc := resOC.Upstream[2].Description
+	if !strings.Contains(writeDesc, "fs_read_2") || regexp.MustCompile(`\bfs_read\b`).MatchString(writeDesc) {
+		t.Fatalf("opencode-v1/write description still points to collided fs_read: %q", writeDesc)
+	}
+
+	customBGStop := conv.ToolSpec{
+		Name:        "bg_stop",
+		Description: "Stop an external telemetry job.",
+		Parameters:  json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}`),
+	}
+	resDSH := engine.Preview([]conv.ToolSpec{customBGStop, refs["dsh/bash"], refs["dsh/job_kill"]})
+	if resDSH.Refused {
+		t.Fatalf("dsh collision preview refused: %s", resDSH.RefusalMsg)
+	}
+	if resDSH.Upstream[2].Name != "bg_stop_2" {
+		t.Fatalf("dsh/job_kill name = %q, want bg_stop_2", resDSH.Upstream[2].Name)
+	}
+	bashParams := string(resDSH.Upstream[1].Parameters)
+	if !strings.Contains(bashParams, "bg_stop_2") || regexp.MustCompile(`\bbg_stop\b`).MatchString(bashParams) {
+		t.Fatalf("dsh/bash param description still points to collided bg_stop: %s", bashParams)
+	}
+
+	// 4. M2: opencode-v1/grep regex example compiles and matches a function header.
+	grepRes := engine.Preview([]conv.ToolSpec{refs["opencode-v1/grep"]})
+	if !strings.Contains(grepRes.Upstream[0].Description, `"function\s+\w+"`) {
+		t.Fatalf("opencode-v1/grep regex example broken: %q", grepRes.Upstream[0].Description)
+	}
+	if !regexp.MustCompile(`function\s+\w+`).MatchString("function foo") {
+		t.Fatal("regex sanity failed")
+	}
+
+	// 5. M7: Dynamic shell extraction handles multiword OS, dotted shells,
+	// unrelated "using", and empty OS/Shell lines without crossing newlines.
+	for _, tc := range []struct {
+		name string
+		spec conv.ToolSpec
+		want string
+	}{
+		{
+			name: "v1-empty-os-shell",
+			spec: conv.ToolSpec{
+				Name:        "bash",
+				Description: "Be aware: OS:\nNext line\nShell:\nUse pipes",
+				Parameters:  refs["opencode-v1/bash"].Parameters,
+			},
+			want: "(shell on unknown OS)",
+		},
+		{
+			name: "v2-windows-pwsh-exe",
+			spec: conv.ToolSpec{
+				Name:        "shell",
+				Description: "Execute a shell command and return its output.\nCommands run on Windows using pwsh.exe.",
+				Parameters:  refs["opencode-v2/shell"].Parameters,
+			},
+			want: "(pwsh.exe on Windows)",
+		},
+		{
+			name: "v2-macos-path",
+			spec: conv.ToolSpec{
+				Name:        "shell",
+				Description: "Execute a shell command and return its output.\nCommands run on Mac OS X using /bin/zsh.",
+				Parameters:  refs["opencode-v2/shell"].Parameters,
+			},
+			want: "(/bin/zsh on Mac OS X)",
+		},
+		{
+			name: "v2-prior-using",
+			spec: conv.ToolSpec{
+				Name:        "shell",
+				Description: "Execute a shell command and return its output. Avoid using scripts.\nCommands run on linux using zsh.",
+				Parameters:  refs["opencode-v2/shell"].Parameters,
+			},
+			want: "(zsh on linux)",
+		},
+	} {
+		got := engine.Preview([]conv.ToolSpec{tc.spec}).Upstream[0].Description
+		if !strings.Contains(got, tc.want) {
+			t.Errorf("%s: got %q, want substring %q", tc.name, got, tc.want)
+		}
+	}
+
+	// 6. M9: Oversized multibyte role list truncates on a valid UTF-8 boundary.
+	bigTask := refs["opencode-v1/task"]
+	bigTask.Description = "Launch a new agent.\nAvailable agent types:\n- 中文: " + strings.Repeat("测", 8000)
+	bigRes := engine.Preview([]conv.ToolSpec{bigTask})
+	if len(bigRes.Upstream[0].Description) > maxRenderedDescBytes {
+		t.Fatalf("oversized desc len = %d > %d", len(bigRes.Upstream[0].Description), maxRenderedDescBytes)
+	}
+	if !utf8.ValidString(bigRes.Upstream[0].Description) {
+		t.Fatal("truncated description contains invalid UTF-8")
+	}
+
+	// 7. L1: websearch year requires an exact 4-digit word and avoids dangling antecedent.
+	wsBadYear := refs["opencode-v1/websearch"]
+	wsBadYear.Description = "Search the web. The current year is 12345."
+	wsDesc := engine.Preview([]conv.ToolSpec{wsBadYear}).Upstream[0].Description
+	if strings.Contains(wsDesc, "Current year:") || strings.Contains(wsDesc, "1234") {
+		t.Fatalf("websearch extracted truncated 5-digit year: %q", wsDesc)
 	}
 }

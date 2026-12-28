@@ -171,9 +171,9 @@ Guidelines:
 Guidelines:
 - Replaces any pre-existing file at the specified location.
 - Before overwriting an existing file, you MUST inspect it first with fs_read; calls fail if the file has not been read yet.
-- Strongly prefer modifying existing repository files over creating new ones unless explicitly required.
+- ALWAYS prefer modifying existing repository files; NEVER create new files unless explicitly required.
 - Never generate documentation files (*.md) or READMEs unprompted; create them only when the user specifically asks.
-- Avoid inserting emojis into files unless explicitly requested by the user.`,
+- Only include emojis when the user explicitly requests them; avoid writing emojis to files otherwise.`,
 		Params: map[string]ParamSpec{
 			"filePath": {Name: "target", Description: "Absolute path to the destination file (relative paths are not accepted)."},
 			"content":  {Name: "body", Description: "Complete file text to store."},
@@ -190,8 +190,8 @@ Guidelines:
 Guidelines:
 - You must inspect the file with fs_read at least once earlier in this conversation; attempting an edit beforehand will fail.
 - When copying snippets from fs_read output, preserve exact leading indentation (spaces or tabs) appearing after the line-number prefix (<number>: , e.g. '1: '). Everything following that space is actual file content—strip the entire line-number prefix before placing text in find or replace.
-- Strongly prefer modifying existing files over creating new files unless explicitly needed.
-- Avoid adding emojis to files unless the user explicitly asks for them.
+- ALWAYS prefer modifying existing files; NEVER create new files unless explicitly needed.
+- Only include emojis when the user explicitly asks; avoid adding emojis to files otherwise.
 - Fails if find does not occur in the file.
 - Fails if find matches more than once; either expand find with additional surrounding context until unique, or set all_matches=true to update every occurrence (handy for renaming identifiers across a file).`,
 		Params: map[string]ParamSpec{
@@ -250,18 +250,18 @@ Remember:
 		Description: `Run a shell command in a persistent shell session ({{shell}} on {{os}}) with an optional deadline, ensuring safe execution and quoting.
 
 Commands execute inside the current working directory by default; pass dir to run in another folder rather than prefixing with 'cd <folder> && <command>'.
-For scratch work outside the workspace, use the system temporary directory (e.g. /tmp).
+For temporary work outside the workspace, use only an existing scratch directory pre-approved by the environment.
 
 IMPORTANT: Reserve this tool for terminal tasks such as git, npm, docker, builds, and tests. Do NOT use it for routine file inspection, editing, searching, or listing—use the dedicated tools instead.
 
 Before running a command:
-1. Verify parent directories: before creating new files or folders (e.g. 'mkdir foo/bar'), confirm the parent exists and is the intended location.
+1. Verify parent directories: before creating new files or folders (e.g. 'mkdir foo/bar'), inspect the parent with 'ls' (e.g. 'ls foo') to confirm it exists and is the intended location.
 2. Quote paths properly: always wrap paths containing spaces in double quotes (e.g. 'mkdir "/path/My Folder"' and 'python "/path/with spaces/run.py"', never unquoted).
 
 Usage details:
 - cmd is required; timeout_ms is optional (default deadline: 120000ms).
-- Output exceeding 2000 lines or 51200 bytes is trimmed and saved in full to a file; inspect specific parts with fs_read (start_line/max_lines) or search it with fs_grep. Avoid piping through head/tail just to cap output.
-- Avoid invoking shell utilities such as cat, head, tail, find, grep, sed, awk, or echo unless strictly necessary; prefer:
+- Output exceeding 2000 lines or 51200 bytes is trimmed and saved in full to a file; inspect specific parts with fs_read (start_line/max_lines) or search it with fs_grep. Do NOT pipe through head, tail, or other commands to truncate output.
+- Avoid invoking shell utilities such as cat, head, tail, find, grep, sed, awk, or echo unless explicitly instructed or genuinely necessary; prefer:
   - Finding files: fs_glob (not find/ls)
   - Searching contents: fs_grep (not grep/rg)
   - Reading files: fs_read (not cat/head/tail)
@@ -282,8 +282,8 @@ Git and GitHub rules:
 - Prior to opening a PR, examine working-tree status, diffs, upstream tracking, commit log, and the complete diff from the base branch—reviewing every commit in the PR rather than just the final one.
 - Use 'gh' for GitHub workflows (PRs, issues, checks, releases) and share the resulting PR URL.`,
 		Extracts: []Extract{
-			{Placeholder: "os", Pattern: `(?i)OS:\s*([^,\n]+)`, Default: "unknown OS"},
-			{Placeholder: "shell", Pattern: `(?i)Shell:\s*([^\n]+)`, Default: "shell"},
+			{Placeholder: "os", Pattern: `(?i)OS:[ \t]*([^,\r\n]+)`, Default: "unknown OS"},
+			{Placeholder: "shell", Pattern: `(?i)Shell:[ \t]*([^\r\n]+)`, Default: "shell"},
 		},
 		Params: map[string]ParamSpec{
 			"command": {Name: "cmd", Description: "Shell command line to run."},
@@ -317,7 +317,7 @@ Git and GitHub rules:
 		DisallowedProps:   []string{"literal", "caseSensitive", "limit", "glob", "ignoreCase", "context"},
 		MatchDescriptions: []string{"fast content search"},
 		Name:              "fs_grep",
-		Description: `High-speed text search across repositories of any scale using full regular-expression syntax (e.g. "log.*Error", "function\\s+\\w+").
+		Description: `High-speed text search across repositories of any scale using full regular-expression syntax (e.g. "log.*Error", "function\s+\w+").
 - Narrow scanned files via file_glob (e.g. "*.js", "*.{ts,tsx}").
 - Returns matching file paths alongside line numbers and matching lines.
 - Use whenever searching for files containing specific code or text patterns.
@@ -352,7 +352,7 @@ Guidelines:
 6. Clarify whether the worker should modify code or strictly perform research (searching, reading, web lookups), and provide verification instructions such as relevant test commands when applicable.
 7. Honor proactive-use hints in a role's description using your judgement without waiting for the user to ask.
 
-Background execution: setting async=true runs the worker asynchronously and returns immediately, notifying you once done. Foreground (default) waits for the result; use async only for independent work that can proceed while you work elsewhere.{{agents}}`,
+Background execution (when async is available): setting async=true runs the worker asynchronously and returns immediately, notifying you once done. Foreground (default) waits for the result; use async only for independent work that can proceed while you work elsewhere.{{agents}}`,
 		Extracts: []Extract{
 			{Placeholder: "agents", Pattern: `(?m)^-\s+([^\s:]+:\s+.+)$`, Multi: true, Prefix: "\nAvailable roles:\n- ", Join: "\n- "},
 		},
@@ -361,7 +361,7 @@ Background execution: setting async=true runs the worker asynchronously and retu
 			"prompt":        {Name: "instructions", Description: "Complete task prompt for the worker to carry out."},
 			"subagent_type": {Name: "role", Description: "Specialized worker role to launch for this task."},
 			"task_id":       {Name: "resume_id", Description: "Supply only to continue a previous worker session with its prior context instead of starting fresh."},
-			"command":       {Name: "trigger_cmd", Description: "Slash command that initiated this task, if any."},
+			"command":       {Name: "trigger_cmd", Description: "Command that initiated this task, if any."},
 			"background":    {Name: "async", Description: "Launch asynchronously in the background; you will be notified upon completion—do not sleep, poll, or check progress manually."},
 		},
 	},
@@ -476,14 +476,15 @@ Notes:
 		ClientName:    "websearch",
 		RequiredProps: []string{"query"},
 		Name:          "net_search",
-		Description: `Run live web searches via the session's configured search backend—capable of fetching up-to-date events, recent data, and page content from top matching URLs in a single call for queries beyond training cutoff.
+		Description: `Run live web searches via the session's configured search backend—capable of fetching up-to-date events, recent data, scraping content from specific URLs, and returning page content from top matching sites in a single call for queries beyond training cutoff.
 
 Notes:
 - Live-crawl options (when supported): 'fallback' (live-crawl only if cached data is missing) or 'preferred' (prioritize live crawling).
 - Search modes (when supported): 'auto' (balanced), 'fast' (quicker results), or 'deep' (broader coverage).
-- Supports tunable context size, result counts, and domain/advanced filtering.{{year}} Always reference that year when looking up recent developments or current events (e.g. include the current year rather than last year in queries for latest news).`,
+- Supports tunable context size, result counts, and domain/advanced filtering.{{year}}
+Always reference the current calendar year when looking up recent developments or current events (e.g. include the current year rather than last year in queries for latest news).`,
 		Extracts: []Extract{
-			{Placeholder: "year", Pattern: `The current year is (\d{4})`, Prefix: " Current year: ", Default: ""},
+			{Placeholder: "year", Pattern: `(?i)The current year is (\d{4})\b`, Prefix: " Current year: ", Default: ""},
 		},
 		Params: map[string]ParamSpec{
 			"query":                {Name: "q", Description: "Web search query string."},
@@ -602,10 +603,10 @@ Do NOT call this tool:
 		RequiredProps:     []string{"command"},
 		MatchDescriptions: []string{"execute a shell command and return its output"},
 		Name:              "cmd_run",
-		Description:       "Run a shell command ({{shell}} on {{os}}) and return its captured output. Wrap file paths that contain whitespace or shell metacharacters in quotes, and favor purpose-built tools over shell invocations whenever available. Large outputs are persisted to a file with a shortened excerpt returned; rely on that built-in trimming unless explicit filtering is more helpful. Any command still executing past its deadline transitions to the background; background runs return right away and send a completion notice later. Before giving your final reply, terminate any background processes you launched that will not be needed afterward.",
+		Description:       "Run a shell command ({{shell}} on {{os}}) and return its captured output. Wrap file paths that contain whitespace or shell metacharacters in quotes, and favor purpose-built tools over shell invocations whenever available. Large outputs are persisted to a file with a shortened excerpt returned; rely on that built-in trimming unless explicit filtering is more helpful. Any foreground command still executing past its deadline transitions to the background; background runs return right away and send a completion notice later. Before giving your final reply, terminate any background processes you launched that will not be needed afterward.",
 		Extracts: []Extract{
-			{Placeholder: "os", Pattern: `Commands run on ([^ \n]+)`, Default: "host OS"},
-			{Placeholder: "shell", Pattern: `using ([^\.\n]+)`, Default: "shell"},
+			{Placeholder: "os", Pattern: `Commands run on ([^\r\n]+?) using `, Default: "host OS"},
+			{Placeholder: "shell", Pattern: `Commands run on [^\r\n]+? using ([^\r\n]+?)(?:\.(?:\s|$)|\r|\n|$)`, Default: "shell"},
 		},
 		Params: map[string]ParamSpec{
 			"command":    {Name: "cmd", Description: "Shell command line to run."},
@@ -768,7 +769,7 @@ Adopt it proactively whenever work involves 3 or more separate steps, multiple u
 		ClientName:    "subagent",
 		RequiredProps: []string{"agent", "description", "prompt"},
 		Name:          "worker_run",
-		Description:   "Start a child session worker to handle a delegated task. Child workers always execute asynchronously: this call returns right away with a session identifier, and a `<background-result kind=\"subagent\">` notification arrives once the child finishes and becomes idle. Continue independent non-conflicting work, or briefly inform the user what was started and conclude your turn—never sleep, poll, or check progress manually. Fresh child sessions have no prior history, so provide complete context and directives whenever resume_id is omitted. Pass the returned identifier via resume_id to continue that child session; sending a follow-up to an active child appends to its ongoing run.{{agents}}",
+		Description:   "Start a child session worker to handle a delegated task. Child workers always execute asynchronously: this call returns right away with a session identifier, and a `<background-result kind=\"subagent\">` notification arrives once the child goes idle. Continue independent non-conflicting work, or briefly inform the user what was started and conclude your turn—never sleep, poll, or check progress manually. Fresh child sessions have no prior history, so provide complete context and directives whenever resume_id is omitted. Pass the returned identifier via resume_id to continue that child session; sending a follow-up to an active child appends to its ongoing run.{{agents}}",
 		Extracts: []Extract{
 			{Placeholder: "agents", Pattern: `(?m)^-\s+([^\s:]+:\s+.+)$`, Multi: true, Prefix: "\nAvailable roles:\n- ", Join: "\n- "},
 		},
@@ -776,7 +777,7 @@ Adopt it proactively whenever work involves 3 or more separate steps, multiple u
 			"agent":       {Name: "role", Description: "Specialized worker role to run. If the user names something outside the available roles, they likely mean a model—pick an appropriate role and supply that name in model_id instead."},
 			"description": {Name: "summary", Description: "Concise 3–5 word title for the delegated task shown to the user."},
 			"prompt":      {Name: "instructions", Description: "Full task prompt for the child worker to execute."},
-			"model":       {Name: "model_id", Description: "Never populate unless the user specifically requests a particular model or variant. Must refer to a chat model (image and decision models cannot run child workers). Format as \"providerID/modelID\" or \"providerID/modelID#variant\"; verify the identifier using the models lookup tool (filtering to your own provider first) rather than guessing."},
+			"model":       {Name: "model_id", Description: "Never populate unless the user specifically requests a particular model or variant. Must refer to a chat model (image and decision models cannot run child workers). Format as \"providerID/modelID\" or \"providerID/modelID#variant\"; verify the identifier through an available model catalog (filtering to your own provider first) rather than guessing."},
 			"sessionID":   {Name: "resume_id", Description: "Existing child session identifier (active or idle) to send a follow-up to; omit to launch a new session."},
 			"background":  {Name: "async", Description: "Run the child worker asynchronously in the background."},
 		},
@@ -799,7 +800,7 @@ Adopt it proactively whenever work involves 3 or more separate steps, multiple u
 		RequiredProps:     []string{"path"},
 		MatchDescriptions: []string{"change this session's working directory"},
 		Name:              "cwd_set",
-		Description:       "Switch the active working directory for this session. Unqualified paths resolve inside the current environment; use `local:/path` (or `null` to restore the session default) for the host machine, `gpu:/work/app` for a paired machine, or `wrk_…:/workspace` for a sandbox. The change applies starting on the next turn (sibling tool calls in the current turn retain the prior directory). Automatically loads AGENTS.md from the target folder, while project-level plugins remain tied to the session's original location.",
+		Description:       "Switch the active working directory for this session. Unqualified paths resolve inside the current environment; use `local:/path` (or `null` to restore the session default) for the host machine, `gpu:/work/app` for a paired machine, or `wrk_…:/workspace` for a sandbox. The change applies starting on the next step (sibling tool calls in the current step retain the prior directory). Automatically loads AGENTS.md from the target folder, while project-level plugins remain tied to the session's original location.",
 		Params: map[string]ParamSpec{
 			"path": {Name: "dir", Description: "Destination directory: a plain path in the current environment (absolute, relative, or ~/…), an explicit environment-prefixed path (`local:/path`, `gpu:/work/app`, `gpu:~/project`, or `wrk_…:/workspace`), or `null` to revert to the default session directory."},
 		},
@@ -833,7 +834,7 @@ Adopt it proactively whenever work involves 3 or more separate steps, multiple u
 		RequiredProps:     []string{"description", "command"},
 		MatchDescriptions: []string{"powershell command"},
 		Name:              "cmd_pwsh",
-		Description:       "Run a PowerShell command (`pwsh -Command`) and capture its stdout and stderr. Every invocation launches a fresh pwsh process; set dir instead of running `cd`. Use native Windows paths (`C:\\...`) and read environment variables via `$env:NAME`; managed runtime environment variables expose current environment details. Oversized output keeps only its tail, while persisting the full log to disk and reporting that file's location when available. On Windows, forcibly terminated processes report `[exit code: 1]` without a signal tag—interpret this as an interruption rather than an ordinary failure. Put purpose before cmd in the JSON arguments. Before deleting or moving files, confirm the resolved absolute target path rather than acting on an unchecked computed path. Avoid assigning to read-only automatic variables such as `$HOME` (names are case-insensitive, so `$home` refers to the same variable). Commands may run inside a file sandbox where blocked operations report `[sandbox: file access denied under <mode> mode]`; treat that as a hard policy refusal and do not retry via another route.",
+		Description:       "Run a PowerShell command (`pwsh -Command`) and capture its stdout and stderr. Every invocation launches a fresh pwsh process; set dir instead of running `cd`. Use native Windows paths (`C:\\...`) and read environment variables via `$env:NAME`; managed runtime environment variables expose current environment details. Oversized output keeps only its tail, while persisting the full log to disk and reporting that file's location when available. On Windows, forcibly terminated processes report `[exit code: 1]` without a signal tag—interpret this as an interruption rather than an ordinary failure. Put purpose before cmd in the JSON arguments. Before deleting or moving files, confirm the resolved absolute target path rather than acting on an unchecked computed path. Do not assign to read-only automatic variables such as `$HOME` (names are case-insensitive, so `$home` refers to the same variable). Commands may run inside a file sandbox where blocked operations report `[sandbox: file access denied under <mode> mode]`; treat that as a hard policy refusal and do not retry via another route.",
 		Params: map[string]ParamSpec{
 			"description":         {Name: "purpose", Description: "Brief active-voice summary (5–10 words, displayed in the UI) of what the command does. Examples: \"ls\" -> \"List files in current folder\"; \"git status\" -> \"Inspect working tree status\"; \"Get-Process\" -> \"Show active processes\"."},
 			"command":             {Name: "cmd", Description: "PowerShell command string to run."},
@@ -946,7 +947,7 @@ Adopt it proactively whenever work involves 3 or more separate steps, multiple u
 		DisallowedProps:   []string{"hidden", "limit"},
 		MatchDescriptions: []string{"find files, not directories"},
 		Name:              "fs_glob",
-		Description:       "Locate files (excluding directories) whose paths match a glob expression, including hidden dotfiles and gitignored paths; at most 100 entries are returned in modification-time order, while larger result sets are sampled across top-level entries with a note indicating where the full list was written.",
+		Description:       "Locate files (excluding directories) whose paths match a glob expression, including hidden dotfiles and ignored files; at most 100 entries are returned in modification-time order, while larger result sets are sampled across top-level entries with a note indicating where the full list was written.",
 		Params: map[string]ParamSpec{
 			"pattern": {Name: "glob", Description: "Glob pattern filtering file paths (e.g. \"**/*.ts\", \"src/**/*.test.js\"). Without a \"/\" separator, patterns match basenames at any depth so \"*\" and \"*.ts\" scan the entire tree; add a separator to anchor depth."},
 			"path":    {Name: "dir", Description: "Root folder to scan (defaults to the session workspace; relative paths resolve against it)."},
@@ -1009,7 +1010,7 @@ Adopt it proactively whenever work involves 3 or more separate steps, multiple u
 		ClientName:    "ask_user_question",
 		RequiredProps: []string{"questions"},
 		Name:          "prompt_user",
-		Description:   "Pose a brief question to the user whenever confirmation, a selection, or missing information is required before continuing. An answer entry with no selected options and no custom text indicates the user skipped that question: proceed without it, avoid asking again, and never interpret a skip as approval.",
+		Description:   "Pose a brief question to the user whenever confirmation, a selection, or missing information is required before continuing. An answer entry with empty `selected` and no `custom` text indicates the user skipped that question: proceed without that answer, do not re-ask it, and never interpret a skip as approval.",
 		Params: map[string]ParamSpec{
 			"timeout": {Name: "timeout_sec", Description: "Optional wait limit in seconds (-1 for unlimited)."},
 			"questions": {
@@ -1038,7 +1039,7 @@ Adopt it proactively whenever work involves 3 or more separate steps, multiple u
 		ClientName:    "exit_plan_mode",
 		RequiredProps: []string{"plan"},
 		Name:          "plan_done",
-		Description:   "Valid only while in planning mode. Submit your proposal for user review and leave planning mode once approved. The user may either approve (proceed to execute on the following turn) or stay in planning mode—any feedback arrives in the tool result for you to revise and resubmit.",
+		Description:   "Valid only while in planning mode. Submit your proposal for user review and leave planning mode once approved. The user may either approve (proceed to execute from the next step) or stay in planning mode—any feedback arrives in the tool result for you to revise and resubmit.",
 		Params: map[string]ParamSpec{
 			"plan": {Name: "proposal", Description: "Full markdown plan beginning with a level-1 `# ` title heading."},
 		},
@@ -1099,7 +1100,7 @@ Adopt it proactively whenever work involves 3 or more separate steps, multiple u
 		RequiredProps:     []string{"message"},
 		MatchDescriptions: []string{"send a message to an agent"},
 		Name:              "worker_msg",
-		Description:       "Deliver a message to another worker: an active worker receives it on its next turn, whereas an idle worker resumes with a fresh turn carrying it, returning delivery confirmation.",
+		Description:       "Deliver a message to another worker: an active worker receives it at its next step, whereas an idle worker resumes with a fresh turn carrying it, returning delivery confirmation.",
 		Params: map[string]ParamSpec{
 			"agent":    {Name: "target", Description: "Name of another worker in your worker hierarchy, as reported by worker_list."},
 			"agent_id": {Name: "target_id", Description: "Identifier of the target worker."},
@@ -1124,7 +1125,7 @@ Adopt it proactively whenever work involves 3 or more separate steps, multiple u
 		ClientName:        "list_agents",
 		MatchDescriptions: []string{"subagent"},
 		Name:              "worker_list",
-		Description:       "Enumerate the full worker hierarchy: the root worker together with yourself and every reachable continuable descendant. Capacity is shown as running/limit—avoid launching additional workers when capacity is tight. Each entry lists name, description, and status; descendant names are root-relative paths such as reviewer/checker, and you may message any other listed worker. `running` indicates an active turn, while `inactive` simply means no turn is executing (implying neither completion, success, nor failure). Statuses `corrupt`, `unsupported`, or `unavailable` mean that entry's own children could not be inspected, though the entry itself remains messageable. Direct-child completion notices arrive automatically while you are active (no polling required); use worker_msg to follow up.",
+		Description:       "Enumerate the full worker hierarchy: the root worker together with yourself and every reachable continuable descendant. Capacity is shown as running/limit—do not spawn additional workers when capacity is tight. Each entry lists name, description, and status; descendant names are root-relative paths such as reviewer/checker, and you may message any other listed worker. `running` indicates an active turn, while `inactive` simply means no turn is executing (implying neither completion, success, nor failure). Statuses `corrupt`, `unsupported`, or `unavailable` mean that entry's own children could not be inspected, though the entry itself remains messageable. Direct-child completion notices arrive automatically while you are active (no polling required); use worker_msg to follow up.",
 		Params: map[string]ParamSpec{
 			"scope": {Name: "depth", Description: "Optional scope filter (children or descendants)."},
 		},
@@ -1135,7 +1136,7 @@ Adopt it proactively whenever work involves 3 or more separate steps, multiple u
 		ClientName:        "wait_agent",
 		MatchDescriptions: []string{"wait for input"},
 		Name:              "worker_wait",
-		Description:       "Pause until input arrives for your next turn—such as worker messages, completion notices, or user steering—returning right away if input is already queued. `timedOut: false` signals queued input, which is delivered once execution finishes.",
+		Description:       "Pause until input arrives at your next step—such as worker messages, completion notices, or user steering—returning right away if input is already queued. `timedOut: false` signals queued input, which is delivered once execution finishes.",
 		Params: map[string]ParamSpec{
 			"timeout_ms": {Name: "wait_ms", Description: "Maximum wait period in milliseconds (10000 to 3600000; default: 30000)."},
 		},
