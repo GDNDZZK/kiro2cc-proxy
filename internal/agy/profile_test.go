@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -17,7 +18,7 @@ func TestProfileInstallWritesProfileHooksAndSettings(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(settingsPath), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	seed := `{"theme":"dark","permissions":{"allow":["mcp(*)"],"deny":["read_file(*)","custom(*)"]}}`
+	seed := `{"theme":"dark","large_id":9007199254740993,"permissions":{"allow":["mcp(*)"],"deny":["read_file(*)","custom(*)"]}}`
 	if err := os.WriteFile(settingsPath, []byte(seed), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -81,6 +82,9 @@ func TestProfileInstallWritesProfileHooksAndSettings(t *testing.T) {
 	if settings["theme"] != "dark" {
 		t.Fatalf("theme = %v, want dark", settings["theme"])
 	}
+	if !strings.Contains(string(settingsRaw), `"large_id": 9007199254740993`) {
+		t.Fatalf("settings.json lost precision on large integer:\n%s", settingsRaw)
+	}
 	perms := settings["permissions"].(map[string]any)
 	allow := perms["allow"].([]any)
 	if len(allow) != 1 || allow[0] != "mcp(*)" {
@@ -110,6 +114,14 @@ func TestProfileInstallWritesProfileHooksAndSettings(t *testing.T) {
 
 func TestProfileInstallRejectsCorruptSettings(t *testing.T) {
 	geminiDir := t.TempDir()
+	hooksPath := filepath.Join(geminiDir, "config", "hooks.json")
+	if err := os.MkdirAll(filepath.Dir(hooksPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const existingHooks = `{"custom":{"PreToolUse":[]}}`
+	if err := os.WriteFile(hooksPath, []byte(existingHooks), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	settingsPath := filepath.Join(geminiDir, "antigravity-cli", "settings.json")
 	if err := os.MkdirAll(filepath.Dir(settingsPath), 0o700); err != nil {
 		t.Fatal(err)
@@ -119,5 +131,12 @@ func TestProfileInstallRejectsCorruptSettings(t *testing.T) {
 	}
 	if err := NewProfile(true).Install(geminiDir); err == nil {
 		t.Fatal("want error when settings.json is corrupt")
+	}
+	gotHooks, err := os.ReadFile(hooksPath)
+	if err != nil {
+		t.Fatalf("read hooks.json after failed install: %v", err)
+	}
+	if string(gotHooks) != existingHooks {
+		t.Fatalf("hooks.json was modified before settings validation failed: %s", gotHooks)
 	}
 }

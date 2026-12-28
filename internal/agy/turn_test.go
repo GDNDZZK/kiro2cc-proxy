@@ -772,3 +772,36 @@ func TestAbandonedReopenCloseDoesNotWipeRetryPermissions(t *testing.T) {
 		t.Fatalf("Reopen B tool permission = %s, want allow-1", got)
 	}
 }
+
+func TestTerminalToolCallFrameEmitsEventAndKeepsIdleTimer(t *testing.T) {
+	turn := &Turn{
+		idleAfter: time.Hour,
+		wake:      make(chan struct{}, 1),
+		natives:   map[string]string{},
+		echoSeen:  true,
+		done:      make(chan struct{}),
+	}
+	defer func() {
+		turn.mu.Lock()
+		turn.stopIdleLocked()
+		turn.mu.Unlock()
+	}()
+
+	// Terminal tool_call for an unregistered built-in (e.g. update_steps):
+	// single frame with status="failed", no subsequent tool_call_update.
+	turn.onUpdate(json.RawMessage(`{"sessionUpdate":"tool_call","toolCallId":"tc-1","name":"update_steps","status":"failed"}`))
+	// Terminal tool_call for a bridge MCP tool must remain ignored.
+	turn.onUpdate(json.RawMessage(`{"sessionUpdate":"tool_call","toolCallId":"tc-2","name":"mcp_local_echo","status":"failed"}`))
+
+	turn.mu.Lock()
+	defer turn.mu.Unlock()
+	if len(turn.natives) != 0 {
+		t.Fatalf("natives leaked = %v, want empty", turn.natives)
+	}
+	if turn.idleTimer == nil {
+		t.Fatal("idleTimer disarmed after terminal-only tool_call")
+	}
+	if len(turn.events) != 1 || turn.events[0].Kind != EventNativeTool || turn.events[0].Tool != "update_steps" || !turn.events[0].Failed {
+		t.Fatalf("events = %+v, want single failed EventNativeTool for update_steps", turn.events)
+	}
+}

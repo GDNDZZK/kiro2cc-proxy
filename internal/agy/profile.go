@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -89,8 +90,10 @@ const (
 	profilePromptBase = `You are a helpful assistant.
 - Follow any additional instructions below. Earlier conversation context may appear in <history>, and inline <system> blocks are instructions added at that point.
 - <ADDITIONAL_METADATA>, <USER_SETTINGS_CHANGE>, and <SYSTEM_MESSAGE> blocks come from the system, not the user. Treat them as background facts.`
-	profilePromptWithTools = "\n- Only call tools whose names start with mcp_local_. All other tools are disabled in this environment and must never be called.\n- For two or more independent, non-conflicting tool calls, batch them in a single parallel tool call instead of calling them sequentially; never nest parallel calls."
-	profilePromptNoTools   = "\n- All tools are disabled in this session; do not call any tool and answer directly in text."
+	profilePromptWithTools = `
+- Only call tools whose names start with mcp_local_*. All others are disabled in this environment.
+- For two or more independent, non-conflicting tool calls, batch them in a single parallel tool call instead of calling them sequentially; never nest parallel calls.`
+	profilePromptNoTools   = "\n- All tools are disabled in this session; answer directly in text."
 )
 
 // Profile is one of the two static agent profiles (with or without client tools).
@@ -138,10 +141,12 @@ func yamlString(value string) string {
 // matching PreToolUse hooks and permission deny rules atomically (agy re-reads
 // agents for every session). Unchanged files are left alone.
 func (p Profile) Install(geminiDir string) error {
-	if err := installHooksConfig(geminiDir); err != nil {
+	// Validate and merge settings.json before replacing hooks.json so a corrupt
+	// settings file fails cleanly without mutating hooks.json first.
+	if err := ensurePermissionDenySettings(geminiDir); err != nil {
 		return err
 	}
-	if err := ensurePermissionDenySettings(geminiDir); err != nil {
+	if err := installHooksConfig(geminiDir); err != nil {
 		return err
 	}
 	file := filepath.Join(geminiDir, "config", "agents", p.Name+".md")
@@ -195,8 +200,13 @@ func ensurePermissionDenySettings(geminiDir string) error {
 		return fmt.Errorf("read agy settings: %w", err)
 	}
 	if len(bytes.TrimSpace(raw)) > 0 {
-		if err := json.Unmarshal(raw, &root); err != nil {
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		if err := dec.Decode(&root); err != nil {
 			return fmt.Errorf("parse agy settings: %w", err)
+		}
+		if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+			return fmt.Errorf("parse agy settings: trailing data")
 		}
 		if root == nil {
 			root = map[string]any{}

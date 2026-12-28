@@ -559,6 +559,15 @@ func (t *Turn) applyLocked(update mappedUpdate) {
 		t.natives[update.toolCallID] = update.toolName
 		t.stopIdleLocked() // a long native call produces no frames
 	case updateToolDone, updateToolFailed:
+		if update.fromStart {
+			if update.mcpServer == BridgeServer {
+				return
+			}
+			delete(t.natives, update.toolCallID)
+			t.pushLocked(Event{Kind: EventNativeTool, Tool: update.toolName, Failed: update.kind == updateToolFailed})
+			t.armIdleLocked()
+			return
+		}
 		name, ok := t.natives[update.toolCallID]
 		if !ok {
 			return

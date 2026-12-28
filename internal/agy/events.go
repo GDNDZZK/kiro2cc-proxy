@@ -33,6 +33,7 @@ type mappedUpdate struct {
 	toolCallID string
 	toolName   string
 	mcpServer  string
+	fromStart  bool
 	used, size int64
 }
 
@@ -76,22 +77,20 @@ func mapUpdate(raw json.RawMessage, bridgeServer string) mappedUpdate {
 			return mappedUpdate{}
 		}
 		name, server := splitToolName(u.Name, u.Title, u.Kind, bridgeServer)
+		if kind, terminal := terminalToolUpdate(u.Status, u.RawOutput); terminal {
+			if kind == updateIgnored {
+				return mappedUpdate{}
+			}
+			return mappedUpdate{kind: kind, toolCallID: u.ToolCallID, toolName: name, mcpServer: server, fromStart: true}
+		}
 		return mappedUpdate{kind: updateToolStart, toolCallID: u.ToolCallID, toolName: name, mcpServer: server}
 	case "tool_call_update":
 		if u.ToolCallID == "" {
 			return mappedUpdate{}
 		}
 		name, server := splitToolName(u.Name, "", "", bridgeServer)
-		switch u.Status {
-		case "completed":
-			return mappedUpdate{kind: updateToolDone, toolCallID: u.ToolCallID, toolName: name, mcpServer: server}
-		case "failed":
-			// After an approval agy reports the approved id as failed with
-			// this sentinel while the real work runs under another id.
-			if strings.Contains(string(u.RawOutput), "approved but never executed") {
-				return mappedUpdate{}
-			}
-			return mappedUpdate{kind: updateToolFailed, toolCallID: u.ToolCallID, toolName: name, mcpServer: server}
+		if kind, terminal := terminalToolUpdate(u.Status, u.RawOutput); terminal && kind != updateIgnored {
+			return mappedUpdate{kind: kind, toolCallID: u.ToolCallID, toolName: name, mcpServer: server}
 		}
 		return mappedUpdate{}
 	case "usage_update":
@@ -101,6 +100,21 @@ func mapUpdate(raw json.RawMessage, bridgeServer string) mappedUpdate {
 		return mappedUpdate{kind: updateContextUsage, used: *u.Used, size: *u.Size}
 	}
 	return mappedUpdate{}
+}
+
+func terminalToolUpdate(status string, rawOutput json.RawMessage) (updateKind, bool) {
+	switch status {
+	case "completed":
+		return updateToolDone, true
+	case "failed":
+		// After an approval agy reports the approved id as failed with
+		// this sentinel while the real work runs under another id.
+		if strings.Contains(string(rawOutput), "approved but never executed") {
+			return updateIgnored, true
+		}
+		return updateToolFailed, true
+	}
+	return updateIgnored, false
 }
 
 func chunkText(content json.RawMessage) string {

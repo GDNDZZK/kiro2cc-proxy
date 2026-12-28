@@ -265,6 +265,11 @@ func decodeSetccR8(body []byte, at int, cc uint8) (reg uint8, size int, ok bool)
 		return 0, 0, false
 	}
 	reg = modrm - modrmRegMask
+	if rex == 0 && reg >= 4 {
+		// Without a REX prefix, ModRM encodings 4..7 address AH/CH/DH/BH rather
+		// than the low-byte registers SPL/BPL/SIL/DIL.
+		return 0, 0, false
+	}
 	if rex == rexB {
 		reg += 8
 	}

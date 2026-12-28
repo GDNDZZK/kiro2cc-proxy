@@ -456,6 +456,21 @@ func TestMatchCallHookPreToolFailClosed(t *testing.T) {
 			t.Fatalf("got %d matches for mismatched merge targets, want 0", len(got))
 		}
 	})
+
+	t.Run("decodeSetccR8_rejects_legacy_high_byte", func(t *testing.T) {
+		if _, _, ok := decodeSetccR8(hexBytes(t, "0f 94 c4"), 0, ccE); ok {
+			t.Fatal("0f 94 c4 (sete ah) must not decode as low-byte register spl")
+		}
+		if reg, size, ok := decodeSetccR8(hexBytes(t, "40 0f 94 c4"), 0, ccE); !ok || reg != 4 || size != 4 {
+			t.Fatalf("40 0f 94 c4 (sete spl) = (%d, %d, %v), want (4, 4, true)", reg, size, ok)
+		}
+		if reg, size, ok := decodeSetccR8(hexBytes(t, "41 0f 94 c4"), 0, ccE); !ok || reg != 12 || size != 4 {
+			t.Fatalf("41 0f 94 c4 (sete r12b) = (%d, %d, %v), want (12, 4, true)", reg, size, ok)
+		}
+		if reg, size, ok := decodeSetccR8(hexBytes(t, "0f 94 c2"), 0, ccE); !ok || reg != 2 || size != 3 {
+			t.Fatalf("0f 94 c2 (sete dl) = (%d, %d, %v), want (2, 3, true)", reg, size, ok)
+		}
+	})
 }
 
 // TestPinnedBuild runs against a real agy: AGYBIN_TEST_BIN=/path/antigravity.
