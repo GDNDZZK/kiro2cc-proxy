@@ -137,6 +137,9 @@ func (g *Gateway) applyConversation(r *run, keys []string) {
 		r.moveReason = state.switchReason()
 		return
 	}
+	if !g.accountCompatibleWithTools(state.account, r.toolFeatures) {
+		return
+	}
 	r.pin = state.account
 	if state.moved != "" {
 		r.reuse = false

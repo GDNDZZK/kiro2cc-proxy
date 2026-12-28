@@ -1074,8 +1074,8 @@ views.settings = (container, openTopic) => {
     const wrapHarnessTools = h("input", { type: "checkbox", checked: s.wrap_harness_tools });
     const refuseHarnessTools = h("input", { type: "checkbox", checked: s.refuse_harness_tools });
     const toolAffinityRouting = h("input", { type: "checkbox", checked: s.tool_affinity_routing });
-    const toolAffinityMinSim = h("input", { type: "number", min: 0.05, max: 1, step: 0.05, value: s.tool_affinity_min_similarity });
-    const toolAffinityWindow = h("input", { value: s.tool_affinity_window, pattern: "[0-9hms.]+" });
+    const toolAffinityMinSim = h("input", { type: "number", min: 0.05, max: 1, step: "any", required: true, value: s.tool_affinity_min_similarity });
+    const toolAffinityWindow = h("input", { required: true, value: s.tool_affinity_window });
     const jsonSettingArea = (saved, defaults, invalidErr, rows = 14) => {
       const area = h("textarea", { rows, spellcheck: "false", class: "tools-full-area" });
       const savedStr = signaturesJSON(saved);

@@ -1,10 +1,13 @@
 package gateway
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -13,9 +16,14 @@ import (
 
 const (
 	defaultToolAffinityMinSimilarity = 0.5
+	minToolAffinitySimilarity        = 0.05
 	maxRecentAffinityEntries         = 64
-	maxToolSchemaDepth               = 8
+	maxToolSchemaDepth               = 16
 )
+
+// errAffinityIncompatible signals that an account's active or recent toolsets
+// do not meet the configured tool-affinity similarity threshold.
+var errAffinityIncompatible = errors.New("account tool affinity incompatible")
 
 // ToolAffinityConfig controls whether sessions with dissimilar post-wrap tool
 // definitions are kept off the same account.
@@ -40,7 +48,7 @@ type affinityReservation struct {
 
 // SetToolAffinity updates the post-wrap tool-affinity routing policy.
 func (g *Gateway) SetToolAffinity(cfg ToolAffinityConfig) {
-	if cfg.MinSimilarity <= 0 || cfg.MinSimilarity > 1 {
+	if !(cfg.MinSimilarity >= minToolAffinitySimilarity && cfg.MinSimilarity <= 1) {
 		cfg.MinSimilarity = defaultToolAffinityMinSimilarity
 	}
 	if cfg.Window < 0 {
@@ -48,11 +56,9 @@ func (g *Gateway) SetToolAffinity(cfg ToolAffinityConfig) {
 	}
 	cp := cfg
 	g.toolAffinity.Store(&cp)
-	if !cfg.Enabled || cfg.Window == 0 {
-		g.mu.Lock()
-		clear(g.recentAffinity)
-		g.mu.Unlock()
-	}
+	g.mu.Lock()
+	g.pruneAllRecentAffinityLocked(g.now())
+	g.mu.Unlock()
 }
 
 func (g *Gateway) toolAffinityConfig() ToolAffinityConfig {
@@ -63,10 +69,10 @@ func (g *Gateway) toolAffinityConfig() ToolAffinityConfig {
 }
 
 // extractToolFeatures builds the per-tool identity set used for tool-count
-// Jaccard similarity from post-wrap upstream tool definitions. Each element
-// represents one tool identified by its name plus its sorted recursive
-// parameter property paths: tools with different parameter sets count as
-// distinct tools, and every tool carries equal weight (1) in the similarity.
+// Jaccard similarity from post-wrap upstream tool definitions normalized the
+// same way as the bridge. Each element represents one tool identified by its
+// name plus its sorted recursive parameter property paths: tools with different
+// parameter sets count as distinct tools, and every tool carries equal weight.
 func extractToolFeatures(tools []conv.ToolSpec) toolFeatureSet {
 	fs := make(toolFeatureSet, len(tools))
 	for _, t := range tools {
@@ -79,15 +85,15 @@ func extractToolFeatures(tools []conv.ToolSpec) toolFeatureSet {
 }
 
 func toolIdentity(t conv.ToolSpec) string {
-	if len(t.Parameters) == 0 {
-		return t.Name
-	}
+	norm := normalizeSchema(t.Parameters)
+	dec := json.NewDecoder(bytes.NewReader(norm))
+	dec.UseNumber()
 	var schema map[string]any
-	if json.Unmarshal(t.Parameters, &schema) != nil {
+	if err := dec.Decode(&schema); err != nil || schema == nil {
 		return t.Name
 	}
 	seen := map[string]struct{}{}
-	collectSchemaParamPaths("", schema, 0, seen)
+	collectSchemaParamPaths(schema, "", schema, 0, map[string]bool{}, seen)
 	if len(seen) == 0 {
 		return t.Name
 	}
@@ -99,53 +105,89 @@ func toolIdentity(t conv.ToolSpec) string {
 	return t.Name + "\x1f" + strings.Join(params, "\x1e")
 }
 
-func collectSchemaParamPaths(prefix string, schema map[string]any, depth int, out map[string]struct{}) {
-	if schema == nil || depth >= maxToolSchemaDepth {
+func encodePropSegment(prefix, seg string) string {
+	part := "p" + strconv.Itoa(len(seg)) + ":" + seg
+	if prefix == "" {
+		return part
+	}
+	return prefix + "/" + part
+}
+
+func encodeArraySegment(prefix string) string {
+	if prefix == "" {
+		return "a"
+	}
+	return prefix + "/a"
+}
+
+func resolveLocalRef(root map[string]any, ref string) (map[string]any, bool) {
+	if !strings.HasPrefix(ref, "#/") {
+		return nil, false
+	}
+	var cur any = root
+	for _, rawSeg := range strings.Split(ref[2:], "/") {
+		seg := strings.ReplaceAll(strings.ReplaceAll(rawSeg, "~1", "/"), "~0", "~")
+		m, ok := cur.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		cur, ok = m[seg]
+		if !ok {
+			return nil, false
+		}
+	}
+	target, ok := cur.(map[string]any)
+	return target, ok
+}
+
+func schemaFallbackHash(schema map[string]any) string {
+	raw, err := json.Marshal(schema)
+	if err != nil {
+		return "err"
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:8])
+}
+
+func collectSchemaParamPaths(root map[string]any, prefix string, schema map[string]any, depth int, visiting map[string]bool, out map[string]struct{}) {
+	if schema == nil {
 		return
+	}
+	if depth >= maxToolSchemaDepth {
+		out[prefix+"/d:"+schemaFallbackHash(schema)] = struct{}{}
+		return
+	}
+	if ref, ok := schema["$ref"].(string); ok && ref != "" {
+		if target, ok := resolveLocalRef(root, ref); ok {
+			if !visiting[ref] {
+				visiting[ref] = true
+				collectSchemaParamPaths(root, prefix, target, depth+1, visiting, out)
+				delete(visiting, ref)
+			}
+		} else {
+			out[prefix+"/r:"+ref] = struct{}{}
+		}
 	}
 	if props, ok := schema["properties"].(map[string]any); ok {
 		for key, raw := range props {
-			path := key
-			if prefix != "" {
-				path = prefix + "." + key
-			}
+			path := encodePropSegment(prefix, key)
 			out[path] = struct{}{}
 			if sub, ok := raw.(map[string]any); ok {
-				collectNestedSchemaPaths(path, sub, depth+1, out)
+				collectSchemaParamPaths(root, path, sub, depth+1, visiting, out)
 			}
 		}
 	}
-	for _, branchKey := range []string{"anyOf", "oneOf"} {
+	if items, ok := schema["items"].(map[string]any); ok {
+		collectSchemaParamPaths(root, encodeArraySegment(prefix), items, depth+1, visiting, out)
+	}
+	for _, branchKey := range []string{"anyOf", "oneOf", "allOf"} {
 		branches, ok := schema[branchKey].([]any)
 		if !ok {
 			continue
 		}
 		for _, b := range branches {
 			if sub, ok := b.(map[string]any); ok {
-				collectSchemaParamPaths(prefix, sub, depth+1, out)
-			}
-		}
-	}
-}
-
-func collectNestedSchemaPaths(path string, prop map[string]any, depth int, out map[string]struct{}) {
-	if depth >= maxToolSchemaDepth {
-		return
-	}
-	if _, hasProps := prop["properties"].(map[string]any); hasProps {
-		collectSchemaParamPaths(path, prop, depth, out)
-	}
-	if items, ok := prop["items"].(map[string]any); ok {
-		collectSchemaParamPaths(path, items, depth, out)
-	}
-	for _, branchKey := range []string{"anyOf", "oneOf"} {
-		branches, ok := prop[branchKey].([]any)
-		if !ok {
-			continue
-		}
-		for _, b := range branches {
-			if sub, ok := b.(map[string]any); ok {
-				collectNestedSchemaPaths(path, sub, depth+1, out)
+				collectSchemaParamPaths(root, prefix, sub, depth+1, visiting, out)
 			}
 		}
 	}
@@ -193,14 +235,19 @@ func toolFeatureKey(fs toolFeatureSet) string {
 
 // evaluateAccountAffinityLocked checks reqFS against all live sessions,
 // in-flight reservations, and within-window recent toolsets on accountID.
+// When skipSessionID is non-empty, that session on accountID is skipped
+// (used when reclaiming the same session during warm reuse).
 // compatible is false if any existing toolset falls below cfg.MinSimilarity.
 // preferred is true when the account is compatible and already has at least one
 // active or recent toolset (so similar toolsets cluster on the same account).
 // Caller must hold g.mu.
-func (g *Gateway) evaluateAccountAffinityLocked(accountID string, reqFS toolFeatureSet, cfg ToolAffinityConfig, now time.Time) (compatible, preferred bool) {
+func (g *Gateway) evaluateAccountAffinityLocked(accountID, skipSessionID string, reqFS toolFeatureSet, cfg ToolAffinityConfig, now time.Time) (compatible, preferred bool) {
 	seen := false
 	for _, sess := range g.sessions {
 		if sess.account.ID() != accountID || !sess.hasToolFeatures {
+			continue
+		}
+		if skipSessionID != "" && sess.id == skipSessionID {
 			continue
 		}
 		if sess.turn == nil && (!sess.proc.Alive() || !sess.proc.HasSession(sess.id)) {
@@ -236,8 +283,59 @@ func (g *Gateway) accountCompatibleWithTools(accountID string, reqFS toolFeature
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	compat, _ := g.evaluateAccountAffinityLocked(accountID, reqFS, cfg, g.now())
+	compat, _ := g.evaluateAccountAffinityLocked(accountID, "", reqFS, cfg, g.now())
 	return compat
+}
+
+// liveSessionAffinityIncompatible reports whether a live session on accountID
+// has recorded tool features incompatible with reqFS while affinity is enabled.
+func (g *Gateway) liveSessionAffinityIncompatible(accountID, sessionID string, reqFS toolFeatureSet) bool {
+	cfg := g.toolAffinityConfig()
+	if !cfg.Enabled {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	sess := g.sessions[sessionRef(accountID, sessionID)]
+	if sess == nil || !sess.hasToolFeatures {
+		return false
+	}
+	return toolFeatureSimilarity(reqFS, sess.toolFeatures) < cfg.MinSimilarity
+}
+
+// hasCompatibleAvailableAccount reports whether any allowed account that offers
+// r's model and is available for its quota group is compatible with r's tool
+// features and has (or will have) capacity to accept the request.
+func (g *Gateway) hasCompatibleAvailableAccount(r *run, releasingAccountID string) bool {
+	capPerAccount := g.pool.TurnsPerAccount()
+	for _, account := range g.accountsFor(r.accounts) {
+		id := account.ID()
+		if r.exclude[id] {
+			continue
+		}
+		if _, _, ok := slugOn(account, r); !ok || account.Available(r.group) != nil {
+			continue
+		}
+		if !g.accountCompatibleWithTools(id, r.toolFeatures) {
+			continue
+		}
+		if id == releasingAccountID || account.Turns() < capPerAccount || (r.evictWaiting && g.hasParkedForUser(r.user, id)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *Gateway) hasParkedForUser(user, accountID string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, sess := range g.sessions {
+		at := sess.turn
+		if at != nil && at.parked != nil && at.turn != nil && !at.finished && sess.user == user && sess.account.ID() == accountID {
+			return true
+		}
+	}
+	return false
 }
 
 func (g *Gateway) recordToolAffinityLocked(accountID string, fs toolFeatureSet) {

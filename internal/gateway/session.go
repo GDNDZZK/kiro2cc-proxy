@@ -81,7 +81,12 @@ func (g *Gateway) start(ctx context.Context, r *run) (*activeTurn, *attemptFailu
 			failure.sessionID = snap.SessionID
 			return nil, failure
 		}
-		if snap.ToolsKey != toolsKeyForPlan(r.toolPlan) {
+		toolsChanged := snap.ToolsKey != toolsKeyForPlan(r.toolPlan) ||
+			g.liveSessionAffinityIncompatible(snap.Account, snap.SessionID, r.toolFeatures)
+		if toolsChanged {
+			if g.toolAffinityConfig().Enabled && !g.hasCompatibleAvailableAccount(r, snap.Account) {
+				return nil, &attemptFailure{err: &conv.Error{Kind: conv.ErrUnavailable, Message: "service temporarily unavailable"}}
+			}
 			// Release any parked turn on the superseded session before opening
 			// a fresh session so MaxWorkers=1 callers do not hit 429.
 			g.cancelParked(ctx, snap.Account, snap.SessionID)
@@ -90,13 +95,20 @@ func (g *Gateway) start(ctx context.Context, r *run) (*activeTurn, *attemptFailu
 			}
 			// A new session on the same account when its tools remain
 			// compatible; if tool-affinity routing rejects the new toolset on
-			// snap.Account, let startFresh pick a compatible account (or 503).
+			// snap.Account, clear any pin and let startFresh pick a compatible
+			// account (or 503).
 			if g.accountCompatibleWithTools(snap.Account, r.toolFeatures) {
 				r.pin = snap.Account
+			} else {
+				r.pin = ""
 			}
 			return g.startFresh(ctx, r, ReplayToolsChanged)
 		}
-		if at := g.tryContinue(ctx, snap, r); at != nil {
+		at, contErr := g.tryContinue(ctx, snap, r)
+		if errors.Is(contErr, errAffinityIncompatible) {
+			return nil, &attemptFailure{err: &conv.Error{Kind: conv.ErrUnavailable, Message: "service temporarily unavailable"}}
+		}
+		if at != nil {
 			r.mode = ModeContinue
 			return at, nil
 		}
@@ -106,6 +118,9 @@ func (g *Gateway) start(ctx context.Context, r *run) (*activeTurn, *attemptFailu
 		}
 		if errors.Is(err, errPositionGone) {
 			continue
+		}
+		if errors.Is(err, errAffinityIncompatible) {
+			return nil, &attemptFailure{err: &conv.Error{Kind: conv.ErrUnavailable, Message: "service temporarily unavailable"}}
 		}
 		var limitErr *conv.Error
 		if errors.As(err, &limitErr) {
@@ -176,16 +191,16 @@ func (g *Gateway) accountFailure(id string, err *accountError) *attemptFailure {
 
 // tryContinue hands the client's tool results (and any trailing user message)
 // to a parked turn whose boundary snapshot is the request's prefix.
-func (g *Gateway) tryContinue(ctx context.Context, snap snapshot, r *run) *activeTurn {
+func (g *Gateway) tryContinue(ctx context.Context, snap snapshot, r *run) (*activeTurn, error) {
 	g.mu.Lock()
 	if ctx.Err() != nil {
 		g.mu.Unlock()
-		return nil
+		return nil, nil
 	}
 	sess := g.sessions[sessionRef(snap.Account, snap.SessionID)]
 	if sess == nil || sess.turn == nil {
 		g.mu.Unlock()
-		return nil
+		return nil, nil
 	}
 	at := sess.turn
 	sameTurn := at.parked != nil && !at.finished && at.choice == r.choice()
@@ -198,12 +213,18 @@ func (g *Gateway) tryContinue(ctx context.Context, snap snapshot, r *run) *activ
 	}
 	if !sameTurn {
 		g.mu.Unlock()
-		return nil
+		return nil, nil
 	}
 	results, trailing, ok := matchResults(at.parked, r.t.body[snap.Count:])
 	if !ok {
 		g.mu.Unlock()
-		return nil
+		return nil, nil
+	}
+	if cfg := g.toolAffinityConfig(); cfg.Enabled {
+		if compat, _ := g.evaluateAccountAffinityLocked(snap.Account, "", r.toolFeatures, cfg, g.now()); !compat {
+			g.mu.Unlock()
+			return nil, errAffinityIncompatible
+		}
 	}
 	group := at.parked
 	at.parked = nil
@@ -221,14 +242,14 @@ func (g *Gateway) tryContinue(ctx context.Context, snap snapshot, r *run) *activ
 				at.steerErr = err
 				g.mu.Unlock()
 			}
-			return at
+			return at, nil
 		}
 	}
 	if ctx.Err() != nil {
-		return at
+		return at, nil
 	}
 	group.settle(groupResult(group, results, sysNotes), nil)
-	return at
+	return at, nil
 }
 
 // startWarm prompts the snapshot's session with the transcript delta.
@@ -308,7 +329,7 @@ func (g *Gateway) claimFailure(ctx context.Context, snap snapshot, account *pool
 	var limitErr *conv.Error
 	var accountErr *accountError
 	switch {
-	case errors.As(err, &limitErr), ctx.Err() != nil:
+	case errors.As(err, &limitErr), errors.Is(err, errAffinityIncompatible), ctx.Err() != nil:
 		return err
 	case errors.Is(err, errSessionBusy), errors.Is(err, pool.ErrSlotBusy):
 		return newAccountError("the conversation's session is busy", false, err)
@@ -358,6 +379,16 @@ func (g *Gateway) claimSession(ctx context.Context, snap snapshot, account *pool
 				return nil, ctx.Err()
 			}
 		}
+		if cfg := g.toolAffinityConfig(); cfg.Enabled {
+			skipID := ""
+			if sess != nil && sess.hasToolFeatures && toolFeatureSimilarity(r.toolFeatures, sess.toolFeatures) >= cfg.MinSimilarity {
+				skipID = snap.SessionID
+			}
+			if compat, _ := g.evaluateAccountAffinityLocked(snap.Account, skipID, r.toolFeatures, cfg, g.now()); !compat {
+				g.mu.Unlock()
+				return nil, errAffinityIncompatible
+			}
+		}
 		parked, limitErr := g.tryAcquireBusyOrEvictLocked(r)
 		if limitErr != nil {
 			g.mu.Unlock()
@@ -394,6 +425,10 @@ func (g *Gateway) claimSession(ctx context.Context, snap snapshot, account *pool
 		// snapshot recorded after the turn will say: the busy slot taken
 		// above for r.user is released through sess.user.
 		sess.user = r.user
+		if !sess.hasToolFeatures {
+			sess.hasToolFeatures = true
+			sess.toolFeatures = r.toolFeatures
+		}
 		at := newActiveTurn(sess)
 		at.account = account
 		sess.turn = at
@@ -403,8 +438,6 @@ func (g *Gateway) claimSession(ctx context.Context, snap snapshot, account *pool
 		if live {
 			g.mu.Lock()
 			sess.toolPlan = r.toolPlan
-			sess.hasToolFeatures = true
-			sess.toolFeatures = r.toolFeatures
 			g.mu.Unlock()
 			return at, nil
 		}
@@ -487,6 +520,9 @@ func (g *Gateway) startFresh(ctx context.Context, r *run, reason ReplayReason) (
 		if err != nil && r.pin != "" {
 			if failure := g.pinnedFailure(r); failure != nil {
 				return nil, failure
+			}
+			if !g.accountCompatibleWithTools(r.pin, r.toolFeatures) {
+				return nil, &attemptFailure{err: &conv.Error{Kind: conv.ErrUnavailable, Message: "service temporarily unavailable"}}
 			}
 			return nil, g.accountFailure(r.pin, newAccountError("the account holding this conversation is busy", false, err))
 		}
@@ -673,7 +709,7 @@ func (g *Gateway) tryPickAccount(r *run) (*pool.Account, error) {
 			continue
 		}
 		if cfg.Enabled && !exclude[id] {
-			compat, pref := g.evaluateAccountAffinityLocked(id, r.toolFeatures, cfg, now)
+			compat, pref := g.evaluateAccountAffinityLocked(id, "", r.toolFeatures, cfg, now)
 			if !compat {
 				exclude[id] = true
 			} else if pref {
@@ -682,7 +718,7 @@ func (g *Gateway) tryPickAccount(r *run) (*pool.Account, error) {
 		}
 	}
 	account, err := g.pool.PickPrefer(sessionAffinity(r.user, r.t), r.group, exclude, idle, prefer)
-	if err == nil && cfg.Enabled {
+	if err == nil {
 		res := &affinityReservation{accountID: account.ID(), features: r.toolFeatures}
 		g.pendingAffinity[account.ID()] = append(g.pendingAffinity[account.ID()], res)
 		r.affinityRes = res
@@ -763,13 +799,15 @@ func (g *Gateway) launch(at *activeTurn, account *pool.Account, r *run, slug, ti
 	g.mu.Lock()
 	at.account, at.choice, at.slug, at.tier, at.consuming, at.baseSteps, at.started = account, r.choice(), slug, tier, true, baseSteps, time.Now()
 	at.usageSteps = baseSteps
-	at.sess.hasToolFeatures = true
-	at.sess.toolFeatures = r.toolFeatures
+	if !at.sess.hasToolFeatures {
+		at.sess.hasToolFeatures = true
+		at.sess.toolFeatures = r.toolFeatures
+	}
 	if r.affinityRes != nil {
 		g.releaseAffinityLocked(r.affinityRes)
 		r.affinityRes = nil
 	}
-	g.recordToolAffinityLocked(account.ID(), r.toolFeatures)
+	g.recordToolAffinityLocked(account.ID(), at.sess.toolFeatures)
 	account.BeginRun(at, at.started)
 	at.turn = at.sess.proc.RunTurn(agy.TurnSpec{SessionID: at.sess.id, Model: slug, Prompt: prompt})
 	at.sess.lastUsed = time.Now()
@@ -892,7 +930,7 @@ func (g *Gateway) pickParkedForAccount(r *run) *activeTurn {
 			continue
 		}
 		if cfg.Enabled {
-			if compat, _ := g.evaluateAccountAffinityLocked(sess.account.ID(), r.toolFeatures, cfg, now); !compat {
+			if compat, _ := g.evaluateAccountAffinityLocked(sess.account.ID(), "", r.toolFeatures, cfg, now); !compat {
 				continue
 			}
 		}
