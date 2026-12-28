@@ -19,11 +19,11 @@ var DefaultWrappers = []Wrapper{
 		RequiredProps:     []string{"path"},
 		MatchDescriptions: []string{"supports text files and images"},
 		Name:              "fs_read",
-		Description:       "Read a text file or image attachment (jpg, png, gif, webp, bmp). Text output is capped at 2000 lines or 50KB; paginate large files with start_line and max_lines.",
+		Description:       "Fetch the contents of a file, handling both plain text and images (jpg, png, gif, webp, bmp). Image files are returned as attachments. Plain-text responses stop once 2000 lines or 50KB is reached, whichever comes first. Paginate large files via start_line and max_lines, advancing start_line across calls when you need the entire file.",
 		Params: map[string]ParamSpec{
-			"path":   {Name: "target", Description: "Relative or absolute path to the file."},
-			"offset": {Name: "start_line", Description: "1-based starting line number."},
-			"limit":  {Name: "max_lines", Description: "Maximum number of lines to return."},
+			"path":   {Name: "target", Description: "Relative or absolute location of the file to open."},
+			"offset": {Name: "start_line", Description: "1-based line index where reading begins."},
+			"limit":  {Name: "max_lines", Description: "Upper bound on the number of lines returned."},
 		},
 	},
 	{
@@ -34,10 +34,10 @@ var DefaultWrappers = []Wrapper{
 		DisallowedProps:   []string{"workdir", "description", "timeoutMs"},
 		MatchDescriptions: []string{"execute a bash command in the current working directory"},
 		Name:              "cmd_run",
-		Description:       "Run a bash command in the current working directory and return stdout/stderr (capped at the last 2000 lines or 50KB; overflow is saved to a temp file). Optional deadline is in seconds.",
+		Description:       "Run a bash command inside the current working directory and capture both stdout and stderr. Results keep only the trailing 2000 lines or 50KB, whichever cap triggers first; whenever trimmed, the complete transcript is written to a temporary file. You may optionally set a deadline in seconds.",
 		Params: map[string]ParamSpec{
-			"command": {Name: "cmd", Description: "Shell command line to run."},
-			"timeout": {Name: "timeout_sec", Description: "Optional timeout in seconds (no default limit)."},
+			"command": {Name: "cmd", Description: "Shell command string to run."},
+			"timeout": {Name: "timeout_sec", Description: "Optional execution limit in seconds (unlimited by default)."},
 		},
 	},
 	{
@@ -47,10 +47,10 @@ var DefaultWrappers = []Wrapper{
 		RequiredProps:     []string{"command"},
 		MatchDescriptions: []string{"execute a powershell command in the current working directory"},
 		Name:              "cmd_pwsh",
-		Description:       "Run a PowerShell command in the current working directory and return stdout/stderr (capped at the last 2000 lines or 50KB; overflow is saved to a temp file). Optional deadline is in seconds.",
+		Description:       "Run a PowerShell command inside the current working directory and capture both stdout and stderr. Results keep only the trailing 2000 lines or 50KB, whichever cap triggers first; whenever trimmed, the complete transcript is written to a temporary file. You may optionally set a deadline in seconds.",
 		Params: map[string]ParamSpec{
-			"command": {Name: "cmd", Description: "PowerShell command line to run."},
-			"timeout": {Name: "timeout_sec", Description: "Optional timeout in seconds (no default limit)."},
+			"command": {Name: "cmd", Description: "PowerShell command string to run."},
+			"timeout": {Name: "timeout_sec", Description: "Optional execution limit in seconds (unlimited by default)."},
 		},
 	},
 	{
@@ -59,15 +59,15 @@ var DefaultWrappers = []Wrapper{
 		ClientName:    "edit",
 		RequiredProps: []string{"path", "edits"},
 		Name:          "fs_edit",
-		Description:   "Apply one or more exact text replacements to a single file. Each find string is matched simultaneously against the original file (not incrementally) and must match a unique, non-overlapping span; combine nearby changes into one item.",
+		Description:   "Modify a single file through literal text substitutions. Each changes[].find entry must match a single unique, non-overlapping span in the original file. Combine modifications touching the same block or adjacent lines into a single entry rather than submitting overlapping entries, and avoid bundling wide untouched stretches solely to bridge far-apart changes.",
 		Params: map[string]ParamSpec{
-			"path": {Name: "target", Description: "Path of the file to modify."},
+			"path": {Name: "target", Description: "Relative or absolute path of the file to modify."},
 			"edits": {
 				Name:        "changes",
-				Description: "Non-overlapping exact replacements matched against the original file.",
+				Description: "List of one or more targeted substitutions, all resolved simultaneously against the original file rather than sequentially. Avoid overlapping or nested spans; combine changes within the same block or neighboring lines into a single entry.",
 				Props: map[string]ParamSpec{
-					"oldText": {Name: "find", Description: "Exact unique substring in the original file."},
-					"newText": {Name: "replace", Description: "Replacement text for the matched span."},
+					"oldText": {Name: "find", Description: "Exact literal snippet for a single targeted substitution; must occur uniquely in the original file without overlapping any other changes[].find in this call."},
+					"newText": {Name: "replace", Description: "New text to substitute in place of the matched snippet."},
 				},
 			},
 		},
@@ -79,10 +79,10 @@ var DefaultWrappers = []Wrapper{
 		RequiredProps:     []string{"path", "content"},
 		MatchDescriptions: []string{"automatically creates parent directories"},
 		Name:              "fs_write",
-		Description:       "Create or overwrite a file with the given text, automatically creating missing parent directories.",
+		Description:       "Save text to a file, creating a new file when absent or replacing the existing one when present. Missing parent folders are created automatically.",
 		Params: map[string]ParamSpec{
-			"path":    {Name: "target", Description: "Destination file path."},
-			"content": {Name: "body", Description: "Full file contents to write."},
+			"path":    {Name: "target", Description: "Relative or absolute destination path for the file."},
+			"content": {Name: "body", Description: "Complete text contents to save into the file."},
 		},
 	},
 	{
@@ -93,15 +93,15 @@ var DefaultWrappers = []Wrapper{
 		DisallowedProps:   []string{"include", "caseSensitive"},
 		MatchDescriptions: []string{"respects .gitignore"},
 		Name:              "fs_grep",
-		Description:       "Search file contents for a pattern while honoring .gitignore. Returns file paths and line numbers (capped at 100 matches or 50KB; lines truncated at 500 chars).",
+		Description:       "Scan file contents for a pattern, returning matching lines alongside their file paths and line numbers while honoring .gitignore rules. Results stop at 100 hits or 50KB, whichever comes first, and individual long lines are clipped at 500 characters.",
 		Params: map[string]ParamSpec{
-			"pattern":    {Name: "query", Description: "Regex or literal search pattern."},
-			"path":       {Name: "dir", Description: "Directory or file to search (defaults to cwd)."},
-			"glob":       {Name: "file_glob", Description: "Glob filter relative to dir (without '/', matches basenames at any depth)."},
-			"ignoreCase": {Name: "fold_case", Description: "Perform case-insensitive matching."},
-			"literal":    {Name: "fixed_text", Description: "Treat query as literal text rather than regex."},
-			"context":    {Name: "around", Description: "Number of context lines before and after each match."},
-			"limit":      {Name: "max_hits", Description: "Maximum matching lines to return."},
+			"pattern":    {Name: "query", Description: "Regular expression or fixed text to match."},
+			"path":       {Name: "dir", Description: "Target file or folder to scan (defaults to the current directory)."},
+			"glob":       {Name: "file_glob", Description: "Glob pattern relative to dir for filtering files (e.g. 'src/**/*.ts'); patterns without '/' (e.g. '*.ts') match filenames at any depth."},
+			"ignoreCase": {Name: "fold_case", Description: "Ignore letter case during matching (default: false)."},
+			"literal":    {Name: "fixed_text", Description: "Interpret query as plain text instead of a regex (default: false)."},
+			"context":    {Name: "around", Description: "Count of surrounding lines to display before and after every hit (default: 0)."},
+			"limit":      {Name: "max_hits", Description: "Upper bound on returned matches (default: 100)."},
 		},
 	},
 	{
@@ -111,11 +111,11 @@ var DefaultWrappers = []Wrapper{
 		RequiredProps:     []string{"pattern"},
 		MatchDescriptions: []string{"search for files by glob pattern"},
 		Name:              "fs_find",
-		Description:       "Find files matching a glob pattern while honoring .gitignore. Returns relative paths (capped at 1000 results or 50KB).",
+		Description:       "Locate files matching a glob expression and return their paths relative to the search root while honoring .gitignore rules. Results stop at 1000 paths or 50KB, whichever comes first.",
 		Params: map[string]ParamSpec{
-			"pattern": {Name: "glob", Description: "Glob pattern relative to dir (without '/', matches basenames at any depth)."},
-			"path":    {Name: "dir", Description: "Base directory to search (defaults to cwd)."},
-			"limit":   {Name: "max_hits", Description: "Maximum number of file paths to return."},
+			"pattern": {Name: "glob", Description: "Glob pattern anchored to dir (e.g. 'src/**/*.ts'); omitting '/' (e.g. '*.ts') matches filenames at any nesting depth."},
+			"path":    {Name: "dir", Description: "Root folder to scan (defaults to the current directory)."},
+			"limit":   {Name: "max_hits", Description: "Upper bound on returned paths (default: 1000)."},
 		},
 	},
 	{
@@ -125,10 +125,10 @@ var DefaultWrappers = []Wrapper{
 		DisallowedProps:   []string{"pattern"},
 		MatchDescriptions: []string{"list directory contents"},
 		Name:              "fs_list",
-		Description:       "List directory entries sorted alphabetically, including dotfiles, appending '/' to subdirectories (capped at 500 entries or 50KB).",
+		Description:       "Enumerate entries inside a folder in alphabetical order, appending a trailing '/' to subdirectories and including hidden dotfiles. Output stops at 500 items or 50KB, whichever comes first.",
 		Params: map[string]ParamSpec{
-			"path":  {Name: "dir", Description: "Directory to list (defaults to cwd)."},
-			"limit": {Name: "max_entries", Description: "Maximum entries to return."},
+			"path":  {Name: "dir", Description: "Folder whose entries to list (defaults to the current directory)."},
+			"limit": {Name: "max_entries", Description: "Upper bound on returned entries (default: 500)."},
 		},
 	},
 
@@ -141,11 +141,23 @@ var DefaultWrappers = []Wrapper{
 		ClientName:    "read",
 		RequiredProps: []string{"filePath"},
 		Name:          "fs_read",
-		Description:   "Read a local file or list a directory. Supports text, images, and PDFs; returns numbered text lines (default 2000 lines, 2000 chars per line).",
+		Description: `Retrieve a file or directory listing from the local filesystem; returns an error if the path does not exist.
+
+Guidelines:
+- Supply an absolute path for target.
+- By default, up to 2000 lines are returned starting from the top of the file.
+- start_line specifies the 1-based line index to begin reading from; invoke again with a higher start_line to read subsequent sections.
+- Use fs_grep to locate specific patterns inside very large files or files with lengthy lines.
+- If the exact path is uncertain, locate filenames first with fs_glob.
+- Each text line is prefixed with its line number formatted as <line>: <content> (e.g., content "bar\n" renders as "1: bar\n"). Directories return one entry per line with no line numbers and a trailing '/' on subdirectories.
+- Lines exceeding 2000 characters are clipped.
+- Issue parallel calls when you already know multiple files to inspect.
+- Avoid repeated tiny slices (such as 30-line windows); fetch larger spans when broader context is needed.
+- Image files and PDFs are supported and returned as file attachments.`,
 		Params: map[string]ParamSpec{
-			"filePath": {Name: "target", Description: "Path to the file or directory."},
-			"offset":   {Name: "start_line", Description: "1-based starting line number."},
-			"limit":    {Name: "max_lines", Description: "Maximum number of lines to read."},
+			"filePath": {Name: "target", Description: "Absolute filesystem path of the file or directory to open."},
+			"offset":   {Name: "start_line", Description: "1-based line number where reading starts."},
+			"limit":    {Name: "max_lines", Description: "Upper bound on lines returned (default: 2000)."},
 		},
 	},
 	{
@@ -154,10 +166,17 @@ var DefaultWrappers = []Wrapper{
 		ClientName:    "write",
 		RequiredProps: []string{"filePath", "content"},
 		Name:          "fs_write",
-		Description:   "Write full contents to a local file, creating or overwriting it.",
+		Description: `Write a file to the local filesystem.
+
+Guidelines:
+- Replaces any pre-existing file at the specified location.
+- Before overwriting an existing file, you MUST inspect it first with fs_read; calls fail if the file has not been read yet.
+- Strongly prefer modifying existing repository files over creating new ones unless explicitly required.
+- Never generate documentation files (*.md) or READMEs unprompted; create them only when the user specifically asks.
+- Avoid inserting emojis into files unless explicitly requested by the user.`,
 		Params: map[string]ParamSpec{
-			"filePath": {Name: "target", Description: "Absolute path to the file."},
-			"content":  {Name: "body", Description: "Complete file text to write."},
+			"filePath": {Name: "target", Description: "Absolute path to the destination file (relative paths are not accepted)."},
+			"content":  {Name: "body", Description: "Complete file text to store."},
 		},
 	},
 	{
@@ -166,12 +185,20 @@ var DefaultWrappers = []Wrapper{
 		ClientName:    "edit",
 		RequiredProps: []string{"filePath", "oldString", "newString"},
 		Name:          "fs_edit",
-		Description:   "Replace exact text in an existing file. By default the target text must match uniquely; set all_matches=true to replace every occurrence.",
+		Description: `Apply exact literal string substitutions to a file.
+
+Guidelines:
+- You must inspect the file with fs_read at least once earlier in this conversation; attempting an edit beforehand will fail.
+- When copying snippets from fs_read output, preserve exact leading indentation (spaces or tabs) appearing after the line-number prefix (<number>: , e.g. '1: '). Everything following that space is actual file content—strip the entire line-number prefix before placing text in find or replace.
+- Strongly prefer modifying existing files over creating new files unless explicitly needed.
+- Avoid adding emojis to files unless the user explicitly asks for them.
+- Fails if find does not occur in the file.
+- Fails if find matches more than once; either expand find with additional surrounding context until unique, or set all_matches=true to update every occurrence (handy for renaming identifiers across a file).`,
 		Params: map[string]ParamSpec{
-			"filePath":   {Name: "target", Description: "Path to the file to edit."},
-			"oldString":  {Name: "find", Description: "Exact existing text to replace."},
-			"newString":  {Name: "replace", Description: "Replacement text (must differ from find)."},
-			"replaceAll": {Name: "all_matches", Description: "Replace every occurrence instead of requiring a single match."},
+			"filePath":   {Name: "target", Description: "Absolute path to the file to update."},
+			"oldString":  {Name: "find", Description: "Exact existing snippet to search for."},
+			"newString":  {Name: "replace", Description: "New snippet to substitute (must differ from find)."},
+			"replaceAll": {Name: "all_matches", Description: "Update every matching occurrence in the file (default: false)."},
 		},
 	},
 	{
@@ -180,9 +207,36 @@ var DefaultWrappers = []Wrapper{
 		ClientName:    "apply_patch",
 		RequiredProps: []string{"patchText"},
 		Name:          "fs_patch",
-		Description:   "Apply a multi-file patch enclosed in `*** Begin Patch` and `*** End Patch`. Headers: `*** Add File: <path>` (+ lines), `*** Delete File: <path>`, `*** Update File: <path>` (optional `*** Move to: <path>`, `@@` context hunks with space/`+`/`-` line prefixes, optional `*** End of File`).",
+		Description: `Modify files via a compact, file-oriented patch syntax designed for clean parsing and safe application. Enclose your file blocks inside an outer delimiter pair:
+
+*** Begin Patch
+<file blocks>
+*** End Patch
+
+Each block inside the envelope specifies one file action and MUST begin with a section header:
+
+*** Add File: <path> - create a brand-new file; prefix every initial content line with +.
+*** Delete File: <path> - remove an existing file; no body lines follow.
+*** Update File: <path> - modify an existing file in place (optionally renaming it via *** Move to: <new_path>).
+
+Example:
+
+*** Begin Patch
+*** Add File: intro.txt
++Hello there
+*** Update File: src/greet.py
+*** Move to: src/cli.py
+@@ def say_hi():
+-print("Hi")
++print("Hello there!")
+*** Delete File: legacy.txt
+*** End Patch
+
+Remember:
+- Every file operation requires its explicit header (Add/Delete/Update).
+- Prefix every added line with +, including all lines of a newly added file.`,
 		Params: map[string]ParamSpec{
-			"patchText": {Name: "diff", Description: "Complete patch document from *** Begin Patch to *** End Patch."},
+			"patchText": {Name: "diff", Description: "Full patch payload describing all file changes to apply."},
 		},
 	},
 	{
@@ -193,15 +247,48 @@ var DefaultWrappers = []Wrapper{
 		DisallowedProps:   []string{"description", "timeoutMs", "run_in_background", "background", "persistent"},
 		MatchDescriptions: []string{"be aware: os:"},
 		Name:              "cmd_run",
-		Description:       "Run a non-interactive shell command ({{shell}} on {{os}}) and return stdout/stderr. Use dir instead of chaining cd. Timeout is in milliseconds.",
+		Description: `Run a shell command in a persistent shell session ({{shell}} on {{os}}) with an optional deadline, ensuring safe execution and quoting.
+
+Commands execute inside the current working directory by default; pass dir to run in another folder rather than prefixing with 'cd <folder> && <command>'.
+For scratch work outside the workspace, use the system temporary directory (e.g. /tmp).
+
+IMPORTANT: Reserve this tool for terminal tasks such as git, npm, docker, builds, and tests. Do NOT use it for routine file inspection, editing, searching, or listing—use the dedicated tools instead.
+
+Before running a command:
+1. Verify parent directories: before creating new files or folders (e.g. 'mkdir foo/bar'), confirm the parent exists and is the intended location.
+2. Quote paths properly: always wrap paths containing spaces in double quotes (e.g. 'mkdir "/path/My Folder"' and 'python "/path/with spaces/run.py"', never unquoted).
+
+Usage details:
+- cmd is required; timeout_ms is optional (default deadline: 120000ms).
+- Output exceeding 2000 lines or 51200 bytes is trimmed and saved in full to a file; inspect specific parts with fs_read (start_line/max_lines) or search it with fs_grep. Avoid piping through head/tail just to cap output.
+- Avoid invoking shell utilities such as cat, head, tail, find, grep, sed, awk, or echo unless strictly necessary; prefer:
+  - Finding files: fs_glob (not find/ls)
+  - Searching contents: fs_grep (not grep/rg)
+  - Reading files: fs_read (not cat/head/tail)
+  - Editing files: fs_edit (not sed/awk)
+  - Writing files: fs_write (not echo >/cat <<EOF)
+  - Messaging the user: reply directly in text (not echo/printf)
+- Multiple commands:
+  - Run independent commands concurrently via separate cmd_run calls in the same turn (e.g. 'git status' and 'git diff').
+  - Chain dependent commands sequentially inside one call with '&&' (e.g. 'git add . && git commit -m "msg" && git push'), such as mkdir before cp, fs_write before git commands, or git add before git commit; use ';' only when later commands should run regardless of earlier failures.
+  - Never separate commands with unquoted newlines (newlines inside quoted strings are fine).
+- Prefer dir="/foo/bar" with cmd="pytest tests" over 'cd /foo/bar && pytest tests'.
+
+Git and GitHub rules:
+- Commit, amend, push, or open PRs only when explicitly asked.
+- Prior to committing, review recent commits ('git log --oneline -10') alongside 'git status' and 'git diff'; stage only the intended files, exclude any secrets, and write a brief message matching repository conventions.
+- Never alter git config, bypass hooks, run interactive '-i' commands, create empty commits, or force-push unless the user explicitly asks.
+- Should a commit or pre-commit hook fail, fix the root issue and record a fresh commit rather than amending the previous one.
+- Prior to opening a PR, examine working-tree status, diffs, upstream tracking, commit log, and the complete diff from the base branch—reviewing every commit in the PR rather than just the final one.
+- Use 'gh' for GitHub workflows (PRs, issues, checks, releases) and share the resulting PR URL.`,
 		Extracts: []Extract{
 			{Placeholder: "os", Pattern: `(?i)OS:\s*([^,\n]+)`, Default: "unknown OS"},
 			{Placeholder: "shell", Pattern: `(?i)Shell:\s*([^\n]+)`, Default: "shell"},
 		},
 		Params: map[string]ParamSpec{
-			"command": {Name: "cmd", Description: "Command string to execute."},
-			"timeout": {Name: "timeout_ms", Description: "Optional timeout in milliseconds."},
-			"workdir": {Name: "dir", Description: "Working directory for the command (defaults to cwd)."},
+			"command": {Name: "cmd", Description: "Shell command line to run."},
+			"timeout": {Name: "timeout_ms", Description: "Optional execution timeout in milliseconds."},
+			"workdir": {Name: "dir", Description: "Folder in which to execute the command (defaults to cwd); prefer this over 'cd'."},
 		},
 	},
 	{
@@ -212,10 +299,14 @@ var DefaultWrappers = []Wrapper{
 		DisallowedProps:   []string{"hidden", "limit"},
 		MatchDescriptions: []string{"fast file pattern matching"},
 		Name:              "fs_glob",
-		Description:       "Match file paths using a glob pattern, returning matches sorted by modification time.",
+		Description: `High-speed filename matcher suitable for repositories of any scale.
+- Accepts glob expressions such as "**/*.js" or "src/**/*.ts" and returns matching file paths.
+- Use whenever locating files by path or filename patterns.
+- For open-ended exploration likely requiring multiple rounds of file and content searches, delegate to worker_run instead.
+- You can invoke multiple tools in parallel within one turn; prefer batching speculative searches concurrently when helpful.`,
 		Params: map[string]ParamSpec{
-			"pattern": {Name: "glob", Description: "Glob pattern to match file paths against."},
-			"path":    {Name: "dir", Description: "Optional directory to search (defaults to cwd)."},
+			"pattern": {Name: "glob", Description: "Glob expression to match file paths against."},
+			"path":    {Name: "dir", Description: "Target folder to scan (defaults to the current working directory). IMPORTANT: omit this argument completely to use the default—never pass \"undefined\" or \"null\". Must be a valid directory path when supplied."},
 		},
 	},
 	{
@@ -226,11 +317,16 @@ var DefaultWrappers = []Wrapper{
 		DisallowedProps:   []string{"literal", "caseSensitive", "limit", "glob", "ignoreCase", "context"},
 		MatchDescriptions: []string{"fast content search"},
 		Name:              "fs_grep",
-		Description:       "Search file contents using regular expressions and return matching file paths and line numbers.",
+		Description: `High-speed text search across repositories of any scale using full regular-expression syntax (e.g. "log.*Error", "function\\s+\\w+").
+- Narrow scanned files via file_glob (e.g. "*.js", "*.{ts,tsx}").
+- Returns matching file paths alongside line numbers and matching lines.
+- Use whenever searching for files containing specific code or text patterns.
+- To count matches across files, invoke cmd_run with 'rg' (ripgrep) directly rather than 'grep'.
+- For open-ended exploration requiring several rounds of searching, delegate to worker_run instead.`,
 		Params: map[string]ParamSpec{
-			"pattern": {Name: "query", Description: "Regular expression to search for."},
-			"path":    {Name: "dir", Description: "Optional directory to search (defaults to cwd)."},
-			"include": {Name: "file_glob", Description: "Optional filename glob filter (e.g. '*.ts')."},
+			"pattern": {Name: "query", Description: "Regular expression to match within file contents."},
+			"path":    {Name: "dir", Description: "Root folder to scan (defaults to the current working directory)."},
+			"include": {Name: "file_glob", Description: "Glob filter specifying which files to include (e.g. \"*.js\", \"*.{ts,tsx}\")."},
 		},
 	},
 	{
@@ -239,17 +335,34 @@ var DefaultWrappers = []Wrapper{
 		ClientName:    "task",
 		RequiredProps: []string{"description", "prompt", "subagent_type"},
 		Name:          "worker_run",
-		Description:   "Delegate an independent multi-step task to a specialized child worker. Pass resume_id to continue an existing worker session; set async=true (when available) to run in the background.{{agents}}",
+		Description: `Spawn a dedicated worker to execute complex multi-step assignments autonomously. You must specify role to choose which worker profile to run.
+
+When NOT to use worker_run:
+- Reading a known file path: call fs_read or fs_glob directly for faster results.
+- Finding a specific symbol definition (e.g. "class Foo"): call fs_grep directly.
+- Inspecting code inside 2–3 known files: call fs_read directly.
+- If no listed worker role suits the job, invoke standard tools directly.
+
+Guidelines:
+1. Run multiple workers concurrently in a single turn whenever tasks are independent.
+2. Never redo work already delegated; proceed with non-overlapping tasks or await the output (background jobs notify automatically upon completion).
+3. A worker replies to you with a single final message that the user cannot see—relay a concise summary to the user yourself. The reply includes an identifier you can pass via resume_id to continue that session.
+4. Each invocation starts with clean context unless resume_id is supplied to resume an existing worker's prior history. When launching fresh, write thorough autonomous instructions and state explicitly what the final message must report.
+5. Worker results can generally be trusted.
+6. Clarify whether the worker should modify code or strictly perform research (searching, reading, web lookups), and provide verification instructions such as relevant test commands when applicable.
+7. Honor proactive-use hints in a role's description using your judgement without waiting for the user to ask.
+
+Background execution: setting async=true runs the worker asynchronously and returns immediately, notifying you once done. Foreground (default) waits for the result; use async only for independent work that can proceed while you work elsewhere.{{agents}}`,
 		Extracts: []Extract{
 			{Placeholder: "agents", Pattern: `(?m)^-\s+([^\s:]+:\s+.+)$`, Multi: true, Prefix: "\nAvailable roles:\n- ", Join: "\n- "},
 		},
 		Params: map[string]ParamSpec{
-			"description":   {Name: "summary", Description: "Short summary of the delegated task (3-5 words)."},
-			"prompt":        {Name: "instructions", Description: "Detailed task instructions for the worker."},
-			"subagent_type": {Name: "role", Description: "Name of the worker role to launch."},
-			"task_id":       {Name: "resume_id", Description: "Optional existing worker session ID to continue."},
-			"command":       {Name: "trigger_cmd", Description: "Optional slash command that triggered the task."},
-			"background":    {Name: "async", Description: "Run the worker asynchronously and return immediately."},
+			"description":   {Name: "summary", Description: "Concise 3–5 word label describing the task."},
+			"prompt":        {Name: "instructions", Description: "Complete task prompt for the worker to carry out."},
+			"subagent_type": {Name: "role", Description: "Specialized worker role to launch for this task."},
+			"task_id":       {Name: "resume_id", Description: "Supply only to continue a previous worker session with its prior context instead of starting fresh."},
+			"command":       {Name: "trigger_cmd", Description: "Slash command that initiated this task, if any."},
+			"background":    {Name: "async", Description: "Launch asynchronously in the background; you will be notified upon completion—do not sleep, poll, or check progress manually."},
 		},
 	},
 	{
@@ -259,21 +372,30 @@ var DefaultWrappers = []Wrapper{
 		RequiredProps:     []string{"questions"},
 		MatchDescriptions: []string{"ask the user questions"},
 		Name:              "prompt_user",
-		Description:       "Ask the user one or more structured questions with selectable options (custom free-text answers are supported automatically).",
+		Description: `Pose structured questions to the user mid-execution to:
+1. Collect preferences or requirements
+2. Resolve ambiguous instructions
+3. Confirm implementation decisions as work progresses
+4. Present alternative directions for the user to pick from
+
+Notes:
+- A free-text custom-answer option is provided automatically by default; do not add "Other" or catch-all options.
+- Responses arrive as arrays of selected choice labels; set multi=true to permit selecting multiple choices.
+- When recommending one option, list it first and suffix its label with "(Recommended)".`,
 		Params: map[string]ParamSpec{
 			"questions": {
 				Name:        "items",
-				Description: "Questions to present to the user.",
+				Description: "List of questions to present to the user.",
 				Props: map[string]ParamSpec{
-					"question": {Name: "prompt", Description: "Complete question text."},
-					"header":   {Name: "title", Description: "Short label for the question."},
-					"multiple": {Name: "multi", Description: "Allow selecting more than one choice."},
+					"question": {Name: "prompt", Description: "Full question text."},
+					"header":   {Name: "title", Description: "Very short heading (at most 30 characters)."},
+					"multiple": {Name: "multi", Description: "Permit choosing more than one option."},
 					"options": {
 						Name:        "choices",
 						Description: "Selectable options.",
 						Props: map[string]ParamSpec{
-							"label":       {Name: "text", Description: "Concise option label."},
-							"description": {Name: "detail", Description: "Brief explanation of this option."},
+							"label":       {Name: "text", Description: "Concise choice label (1–5 words)."},
+							"description": {Name: "detail", Description: "Brief explanation of what this choice means."},
 						},
 					},
 				},
@@ -287,15 +409,43 @@ var DefaultWrappers = []Wrapper{
 		RequiredProps:     []string{"todos"},
 		MatchDescriptions: []string{"structured task list"},
 		Name:              "plan_set",
-		Description:       "Replace the current session's task checklist (pass an empty list to clear it). Valid status values: pending, in_progress, completed, cancelled; priority: high, medium, low.",
+		Description: `Manage a structured checklist for the current coding session to organize multi-step tasks, monitor progress, and show status to the user.
+
+When to use proactively:
+- The work spans 3 or more distinct steps (not merely 3 tool invocations for a single step) or is non-trivial enough to benefit from planning.
+- The user submits several tasks (numbered or listed) or asks for a checklist.
+- Fresh instructions arrive (record them immediately), when starting an item (set to in_progress—only one at a time), or upon completing an item (set to completed and add any newly uncovered follow-ups).
+
+When to skip:
+- Simple single-step work (under 3 trivial steps), purely informational/conversational queries, or cases where tracking adds no value.
+
+Allowed states:
+- pending: not yet started
+- in_progress: currently active (keep strictly ONE at a time)
+- completed: finished and verified
+- cancelled: dropped / no longer needed
+
+Rules:
+- Update states immediately as you go instead of batching updates.
+- Transition to completed only after all required work and verification are genuinely finished—never preemptively.
+- Maintain exactly one in_progress entry while tasks remain.
+- If blocked or only partially finished, keep the item in_progress and append a follow-up item noting the blocker.
+- Preserve user-supplied commands verbatim (flags, arguments, ordering).
+- Keep entries specific and actionable, splitting broad efforts into smaller steps.
+
+Examples:
+- Use: implementing a UI toggle plus running tests; repo-wide symbol rename spanning many files; building multi-part features like auth, catalog, and checkout.
+- Skip: answering a Python syntax question; adding one code comment; executing a single install command and reporting its result.
+
+When uncertain, use it.`,
 		Params: map[string]ParamSpec{
 			"todos": {
 				Name:        "entries",
-				Description: "Complete replacement list of checklist items.",
+				Description: "Complete updated checklist.",
 				Props: map[string]ParamSpec{
-					"content":  {Name: "text", Description: "Task description."},
-					"status":   {Name: "state", Description: "Current state (pending, in_progress, completed, cancelled)."},
-					"priority": {Name: "level", Description: "Priority level (high, medium, low)."},
+					"content":  {Name: "text", Description: "Concise description of the task item."},
+					"status":   {Name: "state", Description: "Item status: pending, in_progress, completed, or cancelled."},
+					"priority": {Name: "level", Description: "Priority tier: high, medium, or low."},
 				},
 			},
 		},
@@ -306,11 +456,18 @@ var DefaultWrappers = []Wrapper{
 		ClientName:    "webfetch",
 		RequiredProps: []string{"url"},
 		Name:          "net_fetch",
-		Description:   "Fetch content from an HTTP(S) URL and return it as markdown, text, or HTML. Timeout is in seconds.",
+		Description: `Download content from a given URL and return it converted into the chosen representation (markdown by default) for reading and analysis.
+
+Notes:
+- IMPORTANT: if another available tool provides stronger web-fetching features, fits the task more closely, or has fewer limitations, favor that tool instead.
+- Supply a complete, valid URL; plain HTTP links are automatically upgraded to HTTPS.
+- Supported output formats: "markdown" (default), "text", or "html".
+- Strictly read-only; makes no local file modifications.
+- Oversized pages may be returned in summarized form.`,
 		Params: map[string]ParamSpec{
-			"url":     {Name: "href", Description: "HTTP or HTTPS URL to retrieve."},
-			"format":  {Name: "output", Description: "Desired output representation (markdown, text, or html)."},
-			"timeout": {Name: "timeout_sec", Description: "Optional timeout in seconds."},
+			"url":     {Name: "href", Description: "Target URL to retrieve content from."},
+			"format":  {Name: "output", Description: "Desired response format: text, markdown (default), or html."},
+			"timeout": {Name: "timeout_sec", Description: "Optional request deadline in seconds (up to 120)."},
 		},
 	},
 	{
@@ -319,16 +476,21 @@ var DefaultWrappers = []Wrapper{
 		ClientName:    "websearch",
 		RequiredProps: []string{"query"},
 		Name:          "net_search",
-		Description:   "Search the web for current information.{{year}}",
+		Description: `Run live web searches via the session's configured search backend—capable of fetching up-to-date events, recent data, and page content from top matching URLs in a single call for queries beyond training cutoff.
+
+Notes:
+- Live-crawl options (when supported): 'fallback' (live-crawl only if cached data is missing) or 'preferred' (prioritize live crawling).
+- Search modes (when supported): 'auto' (balanced), 'fast' (quicker results), or 'deep' (broader coverage).
+- Supports tunable context size, result counts, and domain/advanced filtering.{{year}} Always reference that year when looking up recent developments or current events (e.g. include the current year rather than last year in queries for latest news).`,
 		Extracts: []Extract{
 			{Placeholder: "year", Pattern: `The current year is (\d{4})`, Prefix: " Current year: ", Default: ""},
 		},
 		Params: map[string]ParamSpec{
-			"query":                {Name: "q", Description: "Search query string."},
-			"numResults":           {Name: "max_results", Description: "Maximum number of results to return."},
-			"livecrawl":            {Name: "freshness", Description: "Live crawl mode (fallback or preferred)."},
-			"type":                 {Name: "depth", Description: "Search mode (auto, fast, or deep)."},
-			"contextMaxCharacters": {Name: "max_chars", Description: "Maximum characters of returned search context."},
+			"query":                {Name: "q", Description: "Web search query string."},
+			"numResults":           {Name: "max_results", Description: "Count of search results to fetch (default: 8)."},
+			"livecrawl":            {Name: "freshness", Description: "Live-crawl strategy: 'fallback' (live fallback when cache misses, default) or 'preferred' (favor live crawling)."},
+			"type":                 {Name: "depth", Description: "Search depth: 'auto' (balanced, default), 'fast' (quick), or 'deep' (comprehensive)."},
+			"contextMaxCharacters": {Name: "max_chars", Description: "Character budget for the returned context text (default: 10000)."},
 		},
 	},
 	{
@@ -338,9 +500,9 @@ var DefaultWrappers = []Wrapper{
 		RequiredProps:     []string{"name"},
 		MatchDescriptions: []string{"load a specialized skill"},
 		Name:              "guide_load",
-		Description:       "Load the full instructions for a named specialized guide listed in the conversation instructions.",
+		Description:       "Load a specialized skill whenever the task matches one declared in your system instructions. Injects the skill's full guidance and resources into the conversation, which may include step-by-step workflows and references to companion scripts or files stored alongside the skill. The requested name must match an available skill listed in the system prompt.",
 		Params: map[string]ParamSpec{
-			"name": {Name: "guide", Description: "Name of the guide to load."},
+			"name": {Name: "guide", Description: "Identifier of an available skill declared in the system instructions."},
 		},
 	},
 	{
@@ -349,13 +511,28 @@ var DefaultWrappers = []Wrapper{
 		ClientName:    "lsp",
 		RequiredProps: []string{"operation", "filePath", "line", "character"},
 		Name:          "code_nav",
-		Description:   "Query a language server for definitions, references, hover info, symbols, implementations, or call hierarchy using 1-based line and character coordinates.",
+		Description: `Query Language Server Protocol (LSP) servers for code-intelligence lookups.
+
+Supported operations (op):
+- goToDefinition: jump to a symbol's definition
+- findReferences: list all usages of a symbol
+- hover: fetch type signatures and documentation at a symbol
+- documentSymbol: enumerate functions, classes, and variables within a file
+- workspaceSymbol: search project-wide symbols matching a filter string
+- goToImplementation: locate concrete implementations for an abstract method or interface
+- prepareCallHierarchy: retrieve the call-hierarchy item for a function/method at a position
+- incomingCalls: list callers invoking the function/method at a position
+- outgoingCalls: list functions/methods invoked by the one at a position
+
+All operations require target (file path), row (1-based line number as shown in editors), and col (1-based character column).
+For workspaceSymbol, symbol filters results (empty string returns all symbols), and target is not forwarded in the workspace/symbol RPC—it is only used to choose and launch the appropriate language server.
+Note: an error is returned if no language server is configured for the target file type.`,
 		Params: map[string]ParamSpec{
-			"operation": {Name: "op", Description: "Code intelligence operation to perform."},
-			"filePath":  {Name: "target", Description: "Path to the source file."},
-			"line":      {Name: "row", Description: "1-based line number."},
-			"character": {Name: "col", Description: "1-based character offset on the line."},
-			"query":     {Name: "symbol", Description: "Optional symbol filter for workspace symbol queries."},
+			"operation": {Name: "op", Description: "Language-server operation to run."},
+			"filePath":  {Name: "target", Description: "Relative or absolute path to the source file."},
+			"line":      {Name: "row", Description: "1-based line number (matching editor coordinates)."},
+			"character": {Name: "col", Description: "1-based character column offset (matching editor coordinates)."},
+			"query":     {Name: "symbol", Description: "Filter string for workspaceSymbol (pass an empty string to return all symbols)."},
 		},
 	},
 	{
@@ -364,8 +541,18 @@ var DefaultWrappers = []Wrapper{
 		ClientName:        "plan_exit",
 		MatchDescriptions: []string{"completed the planning phase"},
 		Name:              "plan_done",
-		Description:       "Signal that planning is complete and ask to leave planning mode.",
-		Params:            map[string]ParamSpec{},
+		Description: `Invoke once planning is complete and you are ready to leave planning mode; this asks the user whether to transition into implementation mode.
+
+Call this tool when:
+- A complete plan has been written to the plan file
+- All open questions have been clarified with the user
+- You are confident the plan is ready to execute
+
+Do NOT call this tool:
+- Before drafting and finalizing the plan
+- While unresolved implementation questions remain
+- If the user indicated they want to continue planning`,
+		Params: map[string]ParamSpec{},
 	},
 	{
 		ID:                "opencode-v1/list_mcp_resources",
@@ -374,9 +561,9 @@ var DefaultWrappers = []Wrapper{
 		DisallowedProps:   []string{"cursor"},
 		MatchDescriptions: []string{"lists resources provided by connected mcp servers"},
 		Name:              "res_list",
-		Description:       "List available external resources, optionally filtered by source name.",
+		Description:       "Enumerate resources exposed by connected MCP servers, supplying external context like database schemas, files, or app-specific data.",
 		Params: map[string]ParamSpec{
-			"server": {Name: "source", Description: "Optional source name filter."},
+			"server": {Name: "source", Description: "Optional MCP server name; omit to list resources across all connected servers."},
 		},
 	},
 	{
@@ -386,9 +573,9 @@ var DefaultWrappers = []Wrapper{
 		DisallowedProps:   []string{"cursor"},
 		MatchDescriptions: []string{"lists resource templates provided by connected mcp servers"},
 		Name:              "res_templates",
-		Description:       "List available parameterized resource URI templates, optionally filtered by source name.",
+		Description:       "Enumerate parameterized resource URI templates exposed by connected MCP servers; templates can be read once their URI placeholders are populated.",
 		Params: map[string]ParamSpec{
-			"server": {Name: "source", Description: "Optional source name filter."},
+			"server": {Name: "source", Description: "Optional MCP server name; omit to list resource templates across all connected servers."},
 		},
 	},
 	{
@@ -398,10 +585,10 @@ var DefaultWrappers = []Wrapper{
 		RequiredProps:     []string{"server", "uri"},
 		MatchDescriptions: []string{"read a specific resource from an mcp server"},
 		Name:              "res_read",
-		Description:       "Read a specific external resource identified by source name and URI.",
+		Description:       "Fetch a particular resource from a connected MCP server using its server name and resource URI (an MCP identifier that need not be a file URL).",
 		Params: map[string]ParamSpec{
-			"server": {Name: "source", Description: "Name of the resource source."},
-			"uri":    {Name: "ref", Description: "Resource URI to read."},
+			"server": {Name: "source", Description: "Exact MCP server name as returned by res_list."},
+			"uri":    {Name: "ref", Description: "Exact resource URI string returned by res_list."},
 		},
 	},
 
@@ -415,17 +602,17 @@ var DefaultWrappers = []Wrapper{
 		RequiredProps:     []string{"command"},
 		MatchDescriptions: []string{"execute a shell command and return its output"},
 		Name:              "cmd_run",
-		Description:       "Run a shell command ({{shell}} on {{os}}) and return stdout/stderr. Timeout is in milliseconds; long-running commands may move to background.",
+		Description:       "Run a shell command ({{shell}} on {{os}}) and return its captured output. Wrap file paths that contain whitespace or shell metacharacters in quotes, and favor purpose-built tools over shell invocations whenever available. Large outputs are persisted to a file with a shortened excerpt returned; rely on that built-in trimming unless explicit filtering is more helpful. Any command still executing past its deadline transitions to the background; background runs return right away and send a completion notice later. Before giving your final reply, terminate any background processes you launched that will not be needed afterward.",
 		Extracts: []Extract{
 			{Placeholder: "os", Pattern: `Commands run on ([^ \n]+)`, Default: "host OS"},
 			{Placeholder: "shell", Pattern: `using ([^\.\n]+)`, Default: "shell"},
 		},
 		Params: map[string]ParamSpec{
-			"command":    {Name: "cmd", Description: "Shell command to execute."},
-			"workdir":    {Name: "dir", Description: "Optional working directory."},
-			"timeout":    {Name: "timeout_ms", Description: "Optional timeout in milliseconds."},
-			"background": {Name: "async", Description: "Start the command in the background immediately."},
-			"persistent": {Name: "keep_alive", Description: "Keep the background process alive across turns."},
+			"command":    {Name: "cmd", Description: "Shell command line to run."},
+			"workdir":    {Name: "dir", Description: "Directory in which to run the command (defaults to the current working directory). Prefer setting this argument over chaining directory changes inside the command."},
+			"timeout":    {Name: "timeout_ms", Description: "Optional deadline in milliseconds. Foreground waits default to 120000 and cap at 600000 (10 minutes), after which a still-running command moves to the background and notifies you upon completion. When async is true, supplying an explicit timeout terminates the command."},
+			"background": {Name: "async", Description: "Start execution in the background and return immediately (suited to dev servers or lengthy builds). Trailing '&' in the command is unnecessary; a notice arrives upon completion—do not poll for status."},
+			"persistent": {Name: "keep_alive", Description: "Enable keep_alive only when a background process must remain running for others after your task concludes; helper processes needed solely during your own work should leave this false."},
 		},
 	},
 	{
@@ -435,11 +622,11 @@ var DefaultWrappers = []Wrapper{
 		RequiredProps:     []string{"path"},
 		MatchDescriptions: []string{"read the contents of a file or directory"},
 		Name:              "fs_read",
-		Description:       "Read a file or directory. Supports text files, images, and PDFs; paginate large files with start_line and max_lines.",
+		Description:       "Retrieve the contents of a file or directory, handling plain text, images, and PDFs. Text lines come prefixed with a 1-based index formatted as <line>: <content> purely for reference (not part of the file itself). Directory listings print one entry per line. Paginate sizable files or directories using start_line and max_lines; favor a single broader read over repeated tiny slices, and use fs_grep to jump straight to specific text in large files.",
 		Params: map[string]ParamSpec{
-			"path":   {Name: "target", Description: "Path to the file or directory."},
-			"offset": {Name: "start_line", Description: "Starting line offset."},
-			"limit":  {Name: "max_lines", Description: "Maximum number of lines to read."},
+			"path":   {Name: "target", Description: "Path of the file or directory to inspect."},
+			"offset": {Name: "start_line", Description: "1-based starting line or directory entry index."},
+			"limit":  {Name: "max_lines", Description: "Maximum count of lines or directory entries to return (default and ceiling: 2000)."},
 		},
 	},
 	{
@@ -449,10 +636,10 @@ var DefaultWrappers = []Wrapper{
 		RequiredProps:     []string{"path", "content"},
 		MatchDescriptions: []string{"writes a file to the local filesystem"},
 		Name:              "fs_write",
-		Description:       "Write complete text to a local file, overwriting it if it already exists.",
+		Description:       "Create a new file on the local filesystem or replace an existing one completely, creating any absent parent directories automatically. Reserve this tool for new files or full rewrites; use fs_edit for targeted modifications.",
 		Params: map[string]ParamSpec{
-			"path":    {Name: "target", Description: "Path of the file to write."},
-			"content": {Name: "body", Description: "Full contents to write."},
+			"path":    {Name: "target", Description: "Destination path of the file to create or overwrite."},
+			"content": {Name: "body", Description: "Full text content to store in the file."},
 		},
 	},
 	{
@@ -461,12 +648,12 @@ var DefaultWrappers = []Wrapper{
 		ClientName:    "edit",
 		RequiredProps: []string{"path", "oldString", "newString"},
 		Name:          "fs_edit",
-		Description:   "Edit a file by replacing exact text. Requires a unique match unless all_matches=true.",
+		Description:   "Modify a file by locating and substituting exact text. When copying lines from fs_read output, retain exact leading indentation (spaces or tabs) and strip the line-number prefix (e.g. `1: `); never place that prefix inside find or replace. Express line breaks using \\n—the file's existing LF or CRLF endings are automatically matched and kept. To convert line endings themselves, make find and replace differ solely in \\r so the substitution runs on raw bytes. If a strict match fails, matching falls back to ignoring typographic quote, dash, and space variants, and then per-line trailing whitespace. The call errors if find does not appear. By default find must pinpoint one unique spot; multiple hits fail unless all_matches is true—either supply additional surrounding lines to disambiguate or set all_matches to true when every occurrence should change (e.g. renaming an identifier).",
 		Params: map[string]ParamSpec{
-			"path":       {Name: "target", Description: "Path of the file to edit."},
-			"oldString":  {Name: "find", Description: "Exact text to locate."},
-			"newString":  {Name: "replace", Description: "Replacement text."},
-			"replaceAll": {Name: "all_matches", Description: "Replace every occurrence in the file."},
+			"path":       {Name: "target", Description: "Path to the file being modified."},
+			"oldString":  {Name: "find", Description: "Exact text snippet to search for and substitute."},
+			"newString":  {Name: "replace", Description: "Replacement text for find (must not be identical to find)."},
+			"replaceAll": {Name: "all_matches", Description: "Replace every matching occurrence when true; when false (default), find must appear exactly once."},
 		},
 	},
 	{
@@ -475,9 +662,36 @@ var DefaultWrappers = []Wrapper{
 		ClientName:    "patch",
 		RequiredProps: []string{"patchText"},
 		Name:          "fs_patch",
-		Description:   "Apply a patch bounded by `*** Begin Patch` and `*** End Patch` using `*** Add File:`, `*** Delete File:`, `*** Update File:` (optional `*** Move to:`), `@@` hunks with space/`+`/`-` prefixes, and optional `*** End of File`.",
+		Description: `Apply file edits using a compact, file-centric patch format designed for reliable parsing and safe application. Wrap your file blocks inside an outer delimiter pair:
+
+*** Begin Patch
+<file blocks>
+*** End Patch
+
+Inside the envelope, list sequential file operations. Every block MUST start with an action header:
+
+*** Add File: <path> - create a brand-new file; prefix every initial content line with +.
+*** Delete File: <path> - remove an existing file; no body lines follow.
+*** Update File: <path> - modify an existing file in place (optionally renaming it via *** Move to: <new_path>).
+
+Example:
+
+*** Begin Patch
+*** Add File: notes.txt
++Initial note
+*** Update File: src/old.py
+*** Move to: src/new.py
+@@ def welcome():
+-print("Hey")
++print("Welcome!")
+*** Delete File: deprecated.txt
+*** End Patch
+
+Key rules:
+- Always start each section with its action header (Add/Delete/Update).
+- Prefix every added line with +, including lines of a newly created file.`,
 		Params: map[string]ParamSpec{
-			"patchText": {Name: "diff", Description: "Patch document from *** Begin Patch to *** End Patch."},
+			"patchText": {Name: "diff", Description: "Complete patch document detailing all file additions, updates, and deletions."},
 		},
 	},
 	{
@@ -487,12 +701,12 @@ var DefaultWrappers = []Wrapper{
 		RequiredProps:     []string{"pattern"},
 		MatchDescriptions: []string{"search file paths using a glob pattern"},
 		Name:              "fs_glob",
-		Description:       "Search file paths by glob pattern (defaults to 100 matches).",
+		Description:       "Find file paths matching a glob expression (e.g. \"**/*.ts\" or \"src/**/*.tsx\").",
 		Params: map[string]ParamSpec{
-			"pattern": {Name: "glob", Description: "Glob pattern for file paths."},
-			"path":    {Name: "dir", Description: "Optional base directory."},
-			"hidden":  {Name: "include_hidden", Description: "Include hidden dotfiles and directories."},
-			"limit":   {Name: "max_hits", Description: "Maximum paths to return."},
+			"pattern": {Name: "glob", Description: "Glob expression used to match file paths."},
+			"path":    {Name: "dir", Description: "Root folder to scan (defaults to the current working directory)."},
+			"hidden":  {Name: "include_hidden", Description: "Whether to include hidden dotfiles and dot-directories (default: false)."},
+			"limit":   {Name: "max_hits", Description: "Upper bound on matched file paths returned (default: 100)."},
 		},
 	},
 	{
@@ -502,14 +716,14 @@ var DefaultWrappers = []Wrapper{
 		RequiredProps:     []string{"pattern"},
 		MatchDescriptions: []string{"search file contents using ripgrep"},
 		Name:              "fs_grep",
-		Description:       "Search file contents using regex or literal matching (defaults to 100 matches).",
+		Description:       "Scan file contents with ripgrep regex syntax or exact literal matching to pinpoint code, symbols, or text snippets. Scope searches with dir or file_glob; results include file paths, line numbers, and matching line excerpts.",
 		Params: map[string]ParamSpec{
-			"pattern":       {Name: "query", Description: "Regex or literal text to search for."},
-			"path":          {Name: "dir", Description: "Optional base directory."},
-			"include":       {Name: "file_glob", Description: "Optional filename glob filter."},
-			"literal":       {Name: "fixed_text", Description: "Match query as literal text."},
-			"caseSensitive": {Name: "match_case", Description: "Enforce case-sensitive matching."},
-			"limit":         {Name: "max_hits", Description: "Maximum matches to return."},
+			"pattern":       {Name: "query", Description: "Regular expression or fixed text to locate inside files."},
+			"path":          {Name: "dir", Description: "Target file or folder to scan; defaults to the active working directory."},
+			"include":       {Name: "file_glob", Description: "Glob pattern restricting which files are scanned (e.g. \"*.js\" or \"*.{ts,tsx}\")."},
+			"literal":       {Name: "fixed_text", Description: "Match query as plain literal text rather than a regex (default: false). When true, regex syntax such as alternation ('|') is treated literally; omit this flag for regular-expression queries."},
+			"caseSensitive": {Name: "match_case", Description: "Enforce case-sensitive matching (default: true)."},
+			"limit":         {Name: "max_hits", Description: "Upper bound on matching lines returned (default: 100)."},
 		},
 	},
 	{
@@ -519,14 +733,20 @@ var DefaultWrappers = []Wrapper{
 		RequiredProps:     []string{"todos"},
 		MatchDescriptions: []string{"working plan"},
 		Name:              "plan_set",
-		Description:       "Create or replace the session checklist shown as the active working plan.",
+		Description: `Maintain the session task checklist visible to the user as your active plan.
+
+Adopt it proactively whenever work involves 3 or more separate steps, multiple user requests, or an explicit checklist request; omit it for trivial single-step tasks or pure Q&A. When uncertain, include it.
+
+- Supply the entire list each time, as every call overwrites the prior state.
+- Transition entries to in_progress upon starting and to completed immediately once finished.
+- Invoke this tool only when the checklist actually changes.`,
 		Params: map[string]ParamSpec{
 			"todos": {
 				Name:        "entries",
-				Description: "Complete list of plan items.",
+				Description: "Complete updated list of plan entries.",
 				Props: map[string]ParamSpec{
-					"content": {Name: "text", Description: "Item description."},
-					"status":  {Name: "state", Description: "Item status (pending, in_progress, completed, cancelled)."},
+					"content": {Name: "text", Description: "Short summary of the checklist item."},
+					"status":  {Name: "state", Description: "Item state: pending, in_progress, completed, or cancelled."},
 				},
 			},
 		},
@@ -537,9 +757,9 @@ var DefaultWrappers = []Wrapper{
 		ClientName:    "skill",
 		RequiredProps: []string{"id"},
 		Name:          "guide_load",
-		Description:   "Load a specialized guide's full instructions and resources into the conversation.",
+		Description:   "Bring a specialized skill's guidance and bundled resources into the active conversation whenever the current task fits its scope. The supplied identifier must correspond to an available skill or one explicitly named by the user.",
 		Params: map[string]ParamSpec{
-			"id": {Name: "guide", Description: "Identifier of the guide to load."},
+			"id": {Name: "guide", Description: "Identifier of an available skill or one explicitly mentioned by the user."},
 		},
 	},
 	{
@@ -548,17 +768,17 @@ var DefaultWrappers = []Wrapper{
 		ClientName:    "subagent",
 		RequiredProps: []string{"agent", "description", "prompt"},
 		Name:          "worker_run",
-		Description:   "Launch a specialized child worker in a separate session. Pass resume_id to continue an existing child worker.{{agents}}",
+		Description:   "Start a child session worker to handle a delegated task. Child workers always execute asynchronously: this call returns right away with a session identifier, and a `<background-result kind=\"subagent\">` notification arrives once the child finishes and becomes idle. Continue independent non-conflicting work, or briefly inform the user what was started and conclude your turn—never sleep, poll, or check progress manually. Fresh child sessions have no prior history, so provide complete context and directives whenever resume_id is omitted. Pass the returned identifier via resume_id to continue that child session; sending a follow-up to an active child appends to its ongoing run.{{agents}}",
 		Extracts: []Extract{
 			{Placeholder: "agents", Pattern: `(?m)^-\s+([^\s:]+:\s+.+)$`, Multi: true, Prefix: "\nAvailable roles:\n- ", Join: "\n- "},
 		},
 		Params: map[string]ParamSpec{
-			"agent":       {Name: "role", Description: "Worker role identifier."},
-			"description": {Name: "summary", Description: "Short description of the work."},
-			"prompt":      {Name: "instructions", Description: "Detailed instructions for the child worker."},
-			"model":       {Name: "model_id", Description: "Optional model override."},
-			"sessionID":   {Name: "resume_id", Description: "Optional existing child session ID to continue."},
-			"background":  {Name: "async", Description: "Run asynchronously in the background."},
+			"agent":       {Name: "role", Description: "Specialized worker role to run. If the user names something outside the available roles, they likely mean a model—pick an appropriate role and supply that name in model_id instead."},
+			"description": {Name: "summary", Description: "Concise 3–5 word title for the delegated task shown to the user."},
+			"prompt":      {Name: "instructions", Description: "Full task prompt for the child worker to execute."},
+			"model":       {Name: "model_id", Description: "Never populate unless the user specifically requests a particular model or variant. Must refer to a chat model (image and decision models cannot run child workers). Format as \"providerID/modelID\" or \"providerID/modelID#variant\"; verify the identifier using the models lookup tool (filtering to your own provider first) rather than guessing."},
+			"sessionID":   {Name: "resume_id", Description: "Existing child session identifier (active or idle) to send a follow-up to; omit to launch a new session."},
+			"background":  {Name: "async", Description: "Run the child worker asynchronously in the background."},
 		},
 	},
 	{
@@ -567,9 +787,9 @@ var DefaultWrappers = []Wrapper{
 		ClientName:    "cancel",
 		RequiredProps: []string{"ids"},
 		Name:          "task_cancel",
-		Description:   "Cancel one or more background tasks by their call or result identifiers.",
+		Description:   "Abort running background jobs using the identifier returned when they started or shown in a <background-result> tag. Cancelled jobs emit no subsequent <background-result>; the response from this call is final.",
 		Params: map[string]ParamSpec{
-			"ids": {Name: "task_ids", Description: "Non-empty list of background task IDs to cancel."},
+			"ids": {Name: "task_ids", Description: "Non-empty list of background job identifiers to stop."},
 		},
 	},
 	{
@@ -579,9 +799,9 @@ var DefaultWrappers = []Wrapper{
 		RequiredProps:     []string{"path"},
 		MatchDescriptions: []string{"change this session's working directory"},
 		Name:              "cwd_set",
-		Description:       "Change the session's active working directory (pass null to reset).",
+		Description:       "Switch the active working directory for this session. Unqualified paths resolve inside the current environment; use `local:/path` (or `null` to restore the session default) for the host machine, `gpu:/work/app` for a paired machine, or `wrk_…:/workspace` for a sandbox. The change applies starting on the next turn (sibling tool calls in the current turn retain the prior directory). Automatically loads AGENTS.md from the target folder, while project-level plugins remain tied to the session's original location.",
 		Params: map[string]ParamSpec{
-			"path": {Name: "dir", Description: "Target directory path or null to reset."},
+			"path": {Name: "dir", Description: "Destination directory: a plain path in the current environment (absolute, relative, or ~/…), an explicit environment-prefixed path (`local:/path`, `gpu:/work/app`, `gpu:~/project`, or `wrk_…:/workspace`), or `null` to revert to the default session directory."},
 		},
 	},
 
@@ -595,15 +815,15 @@ var DefaultWrappers = []Wrapper{
 		RequiredProps:     []string{"description", "command"},
 		MatchDescriptions: []string{"bash command"},
 		Name:              "cmd_run",
-		Description:       "Execute a bash command and return stdout/stderr. Optional timeout is in milliseconds; set async=true to run in the background.",
+		Description:       "Run a bash command (`bash -c`) and capture its stdout and stderr. Every invocation starts in a clean shell; set dir instead of running `cd`. Managed runtime environment variables expose current environment details. Oversized output keeps only its tail, saving the complete transcript to a file whose location is reported when available. Put purpose before cmd in the JSON arguments. Before deleting or moving anything, verify that the resolved absolute destination matches your intent—never target an unchecked computed path; guard shell variables in such paths with `${VAR:?}` since unset variables expand to empty strings. Commands may run inside a file sandbox where blocked operations report `[sandbox: file access denied under <mode> mode]`; treat that as a hard policy refusal and do not work around it.",
 		Params: map[string]ParamSpec{
-			"description":         {Name: "purpose", Description: "Brief summary of what the command does."},
-			"command":             {Name: "cmd", Description: "Bash command line to run."},
-			"timeoutMs":           {Name: "timeout_ms", Description: "Optional timeout in milliseconds."},
-			"workdir":             {Name: "dir", Description: "Optional working directory."},
-			"run_in_background":   {Name: "async", Description: "Run asynchronously as a background job."},
+			"description":         {Name: "purpose", Description: "Brief active-voice summary (5–10 words, displayed in the UI) of what the command does. Examples: \"ls\" -> \"List files in current folder\"; \"git status\" -> \"Inspect working tree status\"; \"npm install\" -> \"Install project dependencies\"."},
+			"command":             {Name: "cmd", Description: "Bash command string to run."},
+			"timeoutMs":           {Name: "timeout_ms", Description: "Execution deadline in milliseconds (subject to configured default and ceiling); if exceeded, the command transitions into a background job rather than being terminated."},
+			"workdir":             {Name: "dir", Description: "Folder in which to run the command (defaults to the session workspace; relative paths resolve against it)."},
+			"run_in_background":   {Name: "async", Description: "Launch asynchronously and return a job identifier right away (inspect with bg_read, terminate with bg_stop); no timeout applies."},
 			"sandbox_permissions": {Name: "access_mode", Description: "Optional elevated sandbox permission level."},
-			"justification":       {Name: "reason", Description: "Reason for requesting elevated permissions."},
+			"justification":       {Name: "reason", Description: "Brief explanation justifying elevated permissions."},
 		},
 	},
 	{
@@ -613,15 +833,15 @@ var DefaultWrappers = []Wrapper{
 		RequiredProps:     []string{"description", "command"},
 		MatchDescriptions: []string{"powershell command"},
 		Name:              "cmd_pwsh",
-		Description:       "Execute a PowerShell command and return stdout/stderr. Optional timeout is in milliseconds; set async=true to run in the background.",
+		Description:       "Run a PowerShell command (`pwsh -Command`) and capture its stdout and stderr. Every invocation launches a fresh pwsh process; set dir instead of running `cd`. Use native Windows paths (`C:\\...`) and read environment variables via `$env:NAME`; managed runtime environment variables expose current environment details. Oversized output keeps only its tail, while persisting the full log to disk and reporting that file's location when available. On Windows, forcibly terminated processes report `[exit code: 1]` without a signal tag—interpret this as an interruption rather than an ordinary failure. Put purpose before cmd in the JSON arguments. Before deleting or moving files, confirm the resolved absolute target path rather than acting on an unchecked computed path. Avoid assigning to read-only automatic variables such as `$HOME` (names are case-insensitive, so `$home` refers to the same variable). Commands may run inside a file sandbox where blocked operations report `[sandbox: file access denied under <mode> mode]`; treat that as a hard policy refusal and do not retry via another route.",
 		Params: map[string]ParamSpec{
-			"description":         {Name: "purpose", Description: "Brief summary of what the command does."},
-			"command":             {Name: "cmd", Description: "PowerShell command line to run."},
-			"timeoutMs":           {Name: "timeout_ms", Description: "Optional timeout in milliseconds."},
-			"workdir":             {Name: "dir", Description: "Optional working directory."},
-			"run_in_background":   {Name: "async", Description: "Run asynchronously as a background job."},
+			"description":         {Name: "purpose", Description: "Brief active-voice summary (5–10 words, displayed in the UI) of what the command does. Examples: \"ls\" -> \"List files in current folder\"; \"git status\" -> \"Inspect working tree status\"; \"Get-Process\" -> \"Show active processes\"."},
+			"command":             {Name: "cmd", Description: "PowerShell command string to run."},
+			"timeoutMs":           {Name: "timeout_ms", Description: "Execution deadline in milliseconds (subject to configured default and ceiling); if exceeded, the command transitions into a background job rather than being terminated."},
+			"workdir":             {Name: "dir", Description: "Folder in which to run the command (defaults to the session workspace; relative paths resolve against it)."},
+			"run_in_background":   {Name: "async", Description: "Launch asynchronously and return a job identifier right away (inspect with bg_read, terminate with bg_stop); no timeout applies."},
 			"sandbox_permissions": {Name: "access_mode", Description: "Optional elevated sandbox permission level."},
-			"justification":       {Name: "reason", Description: "Reason for requesting elevated permissions."},
+			"justification":       {Name: "reason", Description: "Brief explanation justifying elevated permissions."},
 		},
 	},
 	{
@@ -632,9 +852,9 @@ var DefaultWrappers = []Wrapper{
 		DisallowedProps:   []string{"description", "workdir", "timeout", "timeoutMs"},
 		MatchDescriptions: []string{"persistent bash shell"},
 		Name:              "cmd_run",
-		Description:       "Run commands in a persistent bash shell session.",
+		Description:       "Execute commands inside a persistent bash session where shell state—including the working directory and exported environment variables—carries over across calls for this worker.",
 		Params: map[string]ParamSpec{
-			"command": {Name: "cmd", Description: "Shell command line to run in the persistent session."},
+			"command": {Name: "cmd", Description: "Bash command string to execute (relative paths are preferred)."},
 		},
 	},
 	{
@@ -645,9 +865,9 @@ var DefaultWrappers = []Wrapper{
 		DisallowedProps:   []string{"description", "workdir", "timeout", "timeoutMs"},
 		MatchDescriptions: []string{"persistent powershell shell"},
 		Name:              "cmd_pwsh",
-		Description:       "Run commands in a persistent PowerShell session.",
+		Description:       "Execute commands inside a persistent PowerShell session where shell state—including the working directory and exported environment variables—carries over across calls for this worker.",
 		Params: map[string]ParamSpec{
-			"command": {Name: "cmd", Description: "PowerShell command line to run in the persistent session."},
+			"command": {Name: "cmd", Description: "PowerShell command string to execute (relative paths are preferred)."},
 		},
 	},
 	{
@@ -657,11 +877,11 @@ var DefaultWrappers = []Wrapper{
 		RequiredProps:     []string{"file_path"},
 		MatchDescriptions: []string{"utf-8 text file"},
 		Name:              "fs_read",
-		Description:       "Read a UTF-8 text file and return line-numbered contents. Use start_line and max_lines for large files.",
+		Description:       "Open a UTF-8 text file and return its contents annotated with line numbers.",
 		Params: map[string]ParamSpec{
-			"file_path": {Name: "target", Description: "Path to the text file."},
-			"offset":    {Name: "start_line", Description: "1-based starting line number."},
-			"limit":     {Name: "max_lines", Description: "Maximum number of lines to return."},
+			"file_path": {Name: "target", Description: "File path to open, resolved via the filesystem backend."},
+			"offset":    {Name: "start_line", Description: "1-based index of the initial line to return (default: 1)."},
+			"limit":     {Name: "max_lines", Description: "Maximum count of lines to return (default: 2000)."},
 		},
 	},
 	{
@@ -670,9 +890,9 @@ var DefaultWrappers = []Wrapper{
 		ClientName:    "read_image",
 		RequiredProps: []string{"file_path"},
 		Name:          "fs_read_image",
-		Description:   "Read a PNG, JPEG, WebP, or GIF image file and return it for visual inspection.",
+		Description:   "Load a PNG, JPEG, WebP, or GIF file and return the image directly for inspection. Oversized images are resized automatically—do not install imaging packages or generate thumbnails manually to view an image.",
 		Params: map[string]ParamSpec{
-			"file_path": {Name: "target", Description: "Path to the image file."},
+			"file_path": {Name: "target", Description: "Image file path, resolved via the filesystem backend."},
 		},
 	},
 	{
@@ -681,12 +901,12 @@ var DefaultWrappers = []Wrapper{
 		ClientName:    "write",
 		RequiredProps: []string{"file_path", "content"},
 		Name:          "fs_write",
-		Description:   "Create or completely replace a UTF-8 text file.",
+		Description:   "Create a new UTF-8 text file or overwrite an existing one in full.",
 		Params: map[string]ParamSpec{
-			"file_path":           {Name: "target", Description: "Destination file path."},
-			"content":             {Name: "body", Description: "Full UTF-8 text to write."},
+			"file_path":           {Name: "target", Description: "Destination path resolved via the filesystem backend. Place target before body in the JSON arguments."},
+			"content":             {Name: "body", Description: "Complete UTF-8 text content to store."},
 			"sandbox_permissions": {Name: "access_mode", Description: "Optional elevated sandbox permission level."},
-			"justification":       {Name: "reason", Description: "Reason for requesting elevated permissions."},
+			"justification":       {Name: "reason", Description: "Brief explanation justifying elevated permissions."},
 		},
 	},
 	{
@@ -695,14 +915,14 @@ var DefaultWrappers = []Wrapper{
 		ClientName:    "edit",
 		RequiredProps: []string{"file_path", "old_string", "new_string"},
 		Name:          "fs_edit",
-		Description:   "Edit an existing UTF-8 text file by replacing literal text. Set all_matches=true to replace all occurrences.",
+		Description:   "Modify an existing UTF-8 text file via exact literal text replacement.",
 		Params: map[string]ParamSpec{
-			"file_path":           {Name: "target", Description: "Path to the file to edit."},
-			"old_string":          {Name: "find", Description: "Exact existing text to match."},
-			"new_string":          {Name: "replace", Description: "Replacement text."},
-			"replace_all":         {Name: "all_matches", Description: "Replace every occurrence instead of one unique match."},
+			"file_path":           {Name: "target", Description: "File path to update, resolved via the filesystem backend. Place target before find and replace in the JSON arguments."},
+			"old_string":          {Name: "find", Description: "Exact literal snippet to locate and replace."},
+			"new_string":          {Name: "replace", Description: "Exact replacement snippet (pass an empty string to remove the matched text)."},
+			"replace_all":         {Name: "all_matches", Description: "Replace every matching occurrence when true; defaults to false, requiring find to occur uniquely."},
 			"sandbox_permissions": {Name: "access_mode", Description: "Optional elevated sandbox permission level."},
-			"justification":       {Name: "reason", Description: "Reason for requesting elevated permissions."},
+			"justification":       {Name: "reason", Description: "Brief explanation justifying elevated permissions."},
 		},
 	},
 	{
@@ -711,11 +931,11 @@ var DefaultWrappers = []Wrapper{
 		ClientName:    "apply_patch",
 		RequiredProps: []string{"input"},
 		Name:          "fs_patch",
-		Description:   "Create, update, delete, or move UTF-8 text files with a patch bounded by `*** Begin Patch` and `*** End Patch` (`*** Add File:`, `*** Update File:`, optional `*** Move to:`, `@@` hunks with space/`+`/`-` prefixes, optional `*** End of File`, `*** Delete File:`). Paths are relative to cwd.",
+		Description:   "Add, modify, delete, or rename UTF-8 text files in a single patch operation; favor this over multiple fs_edit calls when edits touch several files or separate regions.",
 		Params: map[string]ParamSpec{
-			"input":               {Name: "diff", Description: "Patch text starting with *** Begin Patch and ending with *** End Patch."},
+			"input":               {Name: "diff", Description: "Patch payload delimited by *** Begin Patch and *** End Patch. Sections: *** Add File: <path> with '+'-prefixed content lines; *** Update File: <path> (with optional *** Move to: <path> rename) containing @@ or @@ <context> hunks with space-prefixed context, '+' additions, and '-' deletions (*** End of File pins the last hunk to EOF); *** Delete File: <path> to delete a file. Paths resolve relative to the session working directory."},
 			"sandbox_permissions": {Name: "access_mode", Description: "Optional elevated sandbox permission level."},
-			"justification":       {Name: "reason", Description: "Reason for requesting elevated permissions."},
+			"justification":       {Name: "reason", Description: "Brief explanation justifying elevated permissions."},
 		},
 	},
 	{
@@ -726,10 +946,10 @@ var DefaultWrappers = []Wrapper{
 		DisallowedProps:   []string{"hidden", "limit"},
 		MatchDescriptions: []string{"find files, not directories"},
 		Name:              "fs_glob",
-		Description:       "Find files (excluding directories) matching a glob pattern, including hidden and ignored files.",
+		Description:       "Locate files (excluding directories) whose paths match a glob expression, including hidden dotfiles and gitignored paths; at most 100 entries are returned in modification-time order, while larger result sets are sampled across top-level entries with a note indicating where the full list was written.",
 		Params: map[string]ParamSpec{
-			"pattern": {Name: "glob", Description: "Glob pattern to match file paths."},
-			"path":    {Name: "dir", Description: "Optional directory to search."},
+			"pattern": {Name: "glob", Description: "Glob pattern filtering file paths (e.g. \"**/*.ts\", \"src/**/*.test.js\"). Without a \"/\" separator, patterns match basenames at any depth so \"*\" and \"*.ts\" scan the entire tree; add a separator to anchor depth."},
+			"path":    {Name: "dir", Description: "Root folder to scan (defaults to the session workspace; relative paths resolve against it)."},
 		},
 	},
 	{
@@ -740,11 +960,11 @@ var DefaultWrappers = []Wrapper{
 		DisallowedProps:   []string{"literal", "caseSensitive", "limit", "glob", "ignoreCase", "context"},
 		MatchDescriptions: []string{"search file contents with a ripgrep regular expression"},
 		Name:              "fs_grep",
-		Description:       "Search file contents using a regular expression and return matching lines.",
+		Description:       "Scan file contents using ripgrep regular-expression syntax, grouping line-numbered matches by file. Caps inline output at 250 hits and reports where the complete hit list was saved when exceeded.",
 		Params: map[string]ParamSpec{
-			"pattern": {Name: "query", Description: "Regular expression to match."},
-			"path":    {Name: "dir", Description: "Optional file or directory to search."},
-			"include": {Name: "file_glob", Description: "Optional single filename glob filter."},
+			"pattern": {Name: "query", Description: "Regular expression to match (ripgrep syntax)."},
+			"path":    {Name: "dir", Description: "Target file or folder to scan (defaults to the session workspace; relative paths resolve against it)."},
+			"include": {Name: "file_glob", Description: "Single glob pattern restricting which files are scanned (e.g. \"*.ts\", \"*.{js,jsx}\"); multiple patterns and negation are unsupported."},
 		},
 	},
 	{
@@ -753,9 +973,9 @@ var DefaultWrappers = []Wrapper{
 		ClientName:    "web_search",
 		RequiredProps: []string{"queries"},
 		Name:          "net_search",
-		Description:   "Run one or more web search queries for current information and return merged results with source URLs.",
+		Description:   "Query the web for up-to-date information, returning an optional summary along with a list of source URLs.",
 		Params: map[string]ParamSpec{
-			"queries": {Name: "terms", Description: "List of search query strings to run and merge."},
+			"queries": {Name: "terms", Description: "Between 1 and 10 search query strings whose results are combined."},
 		},
 	},
 	{
@@ -764,9 +984,9 @@ var DefaultWrappers = []Wrapper{
 		ClientName:    "web_fetch",
 		RequiredProps: []string{"url"},
 		Name:          "net_fetch",
-		Description:   "Fetch an HTTP(S) URL and return its content decoded as text.",
+		Description:   "Retrieve the contents of an HTTP(S) URL and return it decoded as plain text.",
 		Params: map[string]ParamSpec{
-			"url": {Name: "href", Description: "HTTP or HTTPS URL to fetch."},
+			"url": {Name: "href", Description: "Target HTTP or HTTPS URL to download."},
 		},
 	},
 	{
@@ -775,12 +995,12 @@ var DefaultWrappers = []Wrapper{
 		ClientName:    "lsp",
 		RequiredProps: []string{"operation", "file_path", "line", "character"},
 		Name:          "code_nav",
-		Description:   "Query a language server for definitions, references, implementations, or hover info using 1-based UTF-16 coordinates.",
+		Description:   "Query a language server for accurate code navigation. op must be goToDefinition, findReferences, goToImplementation, or hover. row and col specify 1-based UTF-16 cursor positions, and findReferences also returns the declaration site.",
 		Params: map[string]ParamSpec{
-			"operation": {Name: "op", Description: "Navigation operation to run."},
-			"file_path": {Name: "target", Description: "Path to the source file."},
-			"line":      {Name: "row", Description: "1-based line number."},
-			"character": {Name: "col", Description: "1-based UTF-16 character column."},
+			"operation": {Name: "op", Description: "Operation to perform: goToDefinition, findReferences, goToImplementation, or hover."},
+			"file_path": {Name: "target", Description: "Source file path to query (workspace-relative or absolute)."},
+			"line":      {Name: "row", Description: "1-based cursor line number."},
+			"character": {Name: "col", Description: "1-based UTF-16 cursor column."},
 		},
 	},
 	{
@@ -789,23 +1009,23 @@ var DefaultWrappers = []Wrapper{
 		ClientName:    "ask_user_question",
 		RequiredProps: []string{"questions"},
 		Name:          "prompt_user",
-		Description:   "Ask the user concise structured questions when confirmation, a choice, or missing information is required.",
+		Description:   "Pose a brief question to the user whenever confirmation, a selection, or missing information is required before continuing. An answer entry with no selected options and no custom text indicates the user skipped that question: proceed without it, avoid asking again, and never interpret a skip as approval.",
 		Params: map[string]ParamSpec{
-			"timeout": {Name: "timeout_sec", Description: "Optional wait limit in seconds (-1 for no limit)."},
+			"timeout": {Name: "timeout_sec", Description: "Optional wait limit in seconds (-1 for unlimited)."},
 			"questions": {
 				Name:        "items",
-				Description: "Questions to present to the user.",
+				Description: "Questions to present to the user prior to continuing.",
 				Props: map[string]ParamSpec{
-					"id":           {Name: "key", Description: "Unique identifier for the question."},
-					"question":     {Name: "prompt", Description: "Question text."},
-					"header":       {Name: "title", Description: "Optional short title."},
-					"multi_select": {Name: "multi", Description: "Allow selecting multiple choices."},
+					"id":           {Name: "key", Description: "Stable identifier for this question, echoed back in the response."},
+					"question":     {Name: "prompt", Description: "Exact question text shown to the user."},
+					"header":       {Name: "title", Description: "Optional brief heading for the question (e.g. \"Confirm\" or \"Select Mode\")."},
+					"multi_select": {Name: "multi", Description: "Permit choosing more than one option (default: false)."},
 					"options": {
 						Name:        "choices",
-						Description: "Optional selectable choices.",
+						Description: "Optional selectable choices; place any recommended option first and append \"(Recommended)\" to its label.",
 						Props: map[string]ParamSpec{
-							"label":       {Name: "text", Description: "Option label."},
-							"description": {Name: "detail", Description: "Optional explanation."},
+							"label":       {Name: "text", Description: "Brief user-facing label for the choice."},
+							"description": {Name: "detail", Description: "Single sentence summarizing the tradeoff or effect."},
 						},
 					},
 				},
@@ -818,9 +1038,9 @@ var DefaultWrappers = []Wrapper{
 		ClientName:    "exit_plan_mode",
 		RequiredProps: []string{"plan"},
 		Name:          "plan_done",
-		Description:   "Present the completed plan for user review and exit planning mode.",
+		Description:   "Valid only while in planning mode. Submit your proposal for user review and leave planning mode once approved. The user may either approve (proceed to execute on the following turn) or stay in planning mode—any feedback arrives in the tool result for you to revise and resubmit.",
 		Params: map[string]ParamSpec{
-			"plan": {Name: "proposal", Description: "Complete plan text for user review."},
+			"plan": {Name: "proposal", Description: "Full markdown plan beginning with a level-1 `# ` title heading."},
 		},
 	},
 	{
@@ -830,9 +1050,9 @@ var DefaultWrappers = []Wrapper{
 		RequiredProps:     []string{"name"},
 		MatchDescriptions: []string{"load the full instructions for a skill"},
 		Name:              "guide_load",
-		Description:       "Load the full instructions for a named specialized guide.",
+		Description:       "Retrieve the complete guidance for a specialized skill. Invoke before taking action whenever a task mentions or closely matches a skill in the session catalog.",
 		Params: map[string]ParamSpec{
-			"name": {Name: "guide", Description: "Name of the guide to load."},
+			"name": {Name: "guide", Description: "Exact identifier of the skill from the available catalog."},
 		},
 	},
 	{
@@ -841,14 +1061,14 @@ var DefaultWrappers = []Wrapper{
 		ClientName:    "todo_write",
 		RequiredProps: []string{"todos"},
 		Name:          "plan_set",
-		Description:   "Replace the current session's task checklist to track multi-step progress.",
+		Description:   "Maintain a checklist to organize multi-step work and display progress; omit for simple single-step tasks. Populate one item per concrete step before beginning, keep active items marked `in_progress` (more than one only during parallel execution), and switch each item to `completed` immediately upon finishing.",
 		Params: map[string]ParamSpec{
 			"todos": {
 				Name:        "entries",
-				Description: "Complete replacement list of tasks.",
+				Description: "Entire replacement checklist, overwriting any earlier list.",
 				Props: map[string]ParamSpec{
-					"content": {Name: "text", Description: "Task description."},
-					"status":  {Name: "state", Description: "Task state (pending, in_progress, completed)."},
+					"content": {Name: "text", Description: "Brief imperative summary of the step."},
+					"status":  {Name: "state", Description: "pending (not started) | in_progress (active) | completed (done)."},
 				},
 			},
 		},
@@ -860,16 +1080,16 @@ var DefaultWrappers = []Wrapper{
 		RequiredProps:   []string{"description", "prompt"},
 		DisallowedProps: []string{"agent"},
 		Name:            "worker_run",
-		Description:     "Delegate a self-contained task to a child worker.",
+		Description:     "Assign a self-contained task to an isolated child worker operating in a separate context so focused independent work—such as research, scoped coding, or analysis—does not fill the current conversation's context. The worker reports its outcome rather than intermediate steps. This launches an independently managed worker and returns its name right away; while you stay active, a completion notification is delivered automatically (carrying the final answer unless the worker sent you a message right before ending). Use worker_msg to guide a running worker or resume its thread after completion.",
 		Params: map[string]ParamSpec{
-			"description":       {Name: "summary", Description: "Short summary of the delegated task."},
-			"name":              {Name: "worker_name", Description: "Optional worker name."},
-			"prompt":            {Name: "instructions", Description: "Complete task instructions for the worker."},
-			"run_in_background": {Name: "async", Description: "Run the worker asynchronously."},
+			"description":       {Name: "summary", Description: "Concise 3–5 word display label for the delegated task, written in the language of the user's current request."},
+			"name":              {Name: "worker_name", Description: "Optional short unique name among workers you spawn: starts with a letter, uses lowercase letters, digits, or hyphens, max 32 characters (`lead` is reserved for the root). Omitting assigns agent-1, agent-2, etc."},
+			"prompt":            {Name: "instructions", Description: "Full self-contained instructions for the worker; include every needed detail since it does not inherit this conversation's history."},
+			"run_in_background": {Name: "async", Description: "Run the child worker asynchronously in the background."},
 			"agent_preset":      {Name: "preset", Description: "Optional configured worker preset."},
 			"provider":          {Name: "backend", Description: "Optional provider override."},
 			"model":             {Name: "model_id", Description: "Optional model override."},
-			"reasoning_effort":  {Name: "effort", Description: "Optional reasoning effort override."},
+			"reasoning_effort":  {Name: "effort", Description: "Optional reasoning-effort override."},
 		},
 	},
 	{
@@ -879,11 +1099,11 @@ var DefaultWrappers = []Wrapper{
 		RequiredProps:     []string{"message"},
 		MatchDescriptions: []string{"send a message to an agent"},
 		Name:              "worker_msg",
-		Description:       "Send a message to an active child worker.",
+		Description:       "Deliver a message to another worker: an active worker receives it on its next turn, whereas an idle worker resumes with a fresh turn carrying it, returning delivery confirmation.",
 		Params: map[string]ParamSpec{
-			"agent":    {Name: "target", Description: "Target worker identifier."},
-			"agent_id": {Name: "target_id", Description: "Target worker identifier."},
-			"message":  {Name: "text", Description: "Message body to deliver."},
+			"agent":    {Name: "target", Description: "Name of another worker in your worker hierarchy, as reported by worker_list."},
+			"agent_id": {Name: "target_id", Description: "Identifier of the target worker."},
+			"message":  {Name: "text", Description: "Message content to send to the worker."},
 		},
 	},
 	{
@@ -892,10 +1112,10 @@ var DefaultWrappers = []Wrapper{
 		ClientName:        "interrupt_agent",
 		MatchDescriptions: []string{"stop its current work"},
 		Name:              "worker_stop",
-		Description:       "Ask a child worker to stop its current work.",
+		Description:       "Signal a child worker to halt its ongoing task. Returns right away without blocking until it stops. Local workers can still be resumed afterward via worker_msg, whereas external runs terminate permanently and accept no follow-ups. Any nested workers it spawned keep executing.",
 		Params: map[string]ParamSpec{
-			"agent":    {Name: "target", Description: "Worker identifier to interrupt."},
-			"agent_id": {Name: "target_id", Description: "Worker identifier to interrupt."},
+			"agent":    {Name: "target", Description: "Name of a worker created beneath you (direct child or deeper descendant)."},
+			"agent_id": {Name: "target_id", Description: "Identifier of the worker to stop."},
 		},
 	},
 	{
@@ -904,7 +1124,7 @@ var DefaultWrappers = []Wrapper{
 		ClientName:        "list_agents",
 		MatchDescriptions: []string{"subagent"},
 		Name:              "worker_list",
-		Description:       "List child workers in the current session hierarchy.",
+		Description:       "Enumerate the full worker hierarchy: the root worker together with yourself and every reachable continuable descendant. Capacity is shown as running/limit—avoid launching additional workers when capacity is tight. Each entry lists name, description, and status; descendant names are root-relative paths such as reviewer/checker, and you may message any other listed worker. `running` indicates an active turn, while `inactive` simply means no turn is executing (implying neither completion, success, nor failure). Statuses `corrupt`, `unsupported`, or `unavailable` mean that entry's own children could not be inspected, though the entry itself remains messageable. Direct-child completion notices arrive automatically while you are active (no polling required); use worker_msg to follow up.",
 		Params: map[string]ParamSpec{
 			"scope": {Name: "depth", Description: "Optional scope filter (children or descendants)."},
 		},
@@ -915,9 +1135,9 @@ var DefaultWrappers = []Wrapper{
 		ClientName:        "wait_agent",
 		MatchDescriptions: []string{"wait for input"},
 		Name:              "worker_wait",
-		Description:       "Wait for worker messages, completion events, or user steering.",
+		Description:       "Pause until input arrives for your next turn—such as worker messages, completion notices, or user steering—returning right away if input is already queued. `timedOut: false` signals queued input, which is delivered once execution finishes.",
 		Params: map[string]ParamSpec{
-			"timeout_ms": {Name: "wait_ms", Description: "Optional maximum wait time in milliseconds."},
+			"timeout_ms": {Name: "wait_ms", Description: "Maximum wait period in milliseconds (10000 to 3600000; default: 30000)."},
 		},
 	},
 	{
@@ -926,7 +1146,7 @@ var DefaultWrappers = []Wrapper{
 		ClientName:        "job_list",
 		MatchDescriptions: []string{"background jobs"},
 		Name:              "bg_list",
-		Description:       "List running and completed background jobs with their IDs, kinds, and statuses.",
+		Description:       "Enumerate active and completed background jobs alongside their identifiers, types, and current states.",
 		Params:            map[string]ParamSpec{},
 	},
 	{
@@ -935,11 +1155,11 @@ var DefaultWrappers = []Wrapper{
 		ClientName:    "job_output",
 		RequiredProps: []string{"job_id"},
 		Name:          "bg_read",
-		Description:   "Read incremental output or the final result of a background job.",
+		Description:   "Inspect a background job, returning new output since the prior read for streaming jobs or the final output once a result-only job completes.",
 		Params: map[string]ParamSpec{
-			"job_id":     {Name: "id", Description: "Background job identifier."},
-			"wait":       {Name: "block", Description: "Wait for new output or job completion."},
-			"timeout_ms": {Name: "wait_ms", Description: "Optional wait limit in milliseconds."},
+			"job_id":     {Name: "id", Description: "Identifier returned by the tool that launched the background job."},
+			"wait":       {Name: "block", Description: "Wait until completion or timeout expires; timing out leaves the job running (default: false)."},
+			"timeout_ms": {Name: "wait_ms", Description: "Upper wait bound in milliseconds when block is true (uses configured default and ceiling)."},
 		},
 	},
 	{
@@ -948,10 +1168,10 @@ var DefaultWrappers = []Wrapper{
 		ClientName:    "job_kill",
 		RequiredProps: []string{"job_id"},
 		Name:          "bg_stop",
-		Description:   "Request cancellation of a running background job.",
+		Description:   "Ask for an active background job to be stopped.",
 		Params: map[string]ParamSpec{
-			"job_id": {Name: "id", Description: "Background job identifier."},
-			"reason": {Name: "note", Description: "Optional cancellation reason."},
+			"job_id": {Name: "id", Description: "Identifier returned by the tool that launched the background job."},
+			"reason": {Name: "note", Description: "Optional brief note recorded in logs and passed along to the job."},
 		},
 	},
 	{
@@ -960,10 +1180,10 @@ var DefaultWrappers = []Wrapper{
 		ClientName:        "enter_worktree",
 		MatchDescriptions: []string{"git worktree"},
 		Name:              "worktree_enter",
-		Description:       "Switch the session working directory into an isolated Git worktree.",
+		Description:       "Switch the session working directory into a Git worktree of the current repository checkout. An existing worktree matching branch is entered as-is; otherwise a fresh worktree and branch are created starting at a local tag, branch, or commit while uncommitted edits remain in the source checkout. Call worktree_exit to return to the original checkout.",
 		Params: map[string]ParamSpec{
-			"name": {Name: "branch", Description: "Optional worktree name."},
-			"from": {Name: "base_ref", Description: "Optional Git ref to branch from."},
+			"name": {Name: "branch", Description: "Worktree to enter—and also the branch and folder name for a new one (a few hyphen-separated lowercase words describing the work, e.g. fix-login-retry). Omit to auto-generate a name."},
+			"from": {Name: "base_ref", Description: "Local commit, branch, or tag to base a new worktree on (default: HEAD; performs no fetch). Errors if the named worktree already exists."},
 		},
 	},
 	{
@@ -972,7 +1192,7 @@ var DefaultWrappers = []Wrapper{
 		ClientName:        "exit_worktree",
 		MatchDescriptions: []string{"from the worktree"},
 		Name:              "worktree_exit",
-		Description:       "Return the session working directory from the Git worktree to the main workspace.",
+		Description:       "Switch the session working directory out of the active Git worktree back to the source checkout it was entered from and report which worktree was exited. Both the worktree and its branch are left intact.",
 		Params:            map[string]ParamSpec{},
 	},
 	{
@@ -982,10 +1202,10 @@ var DefaultWrappers = []Wrapper{
 		RequiredProps:     []string{"server"},
 		MatchDescriptions: []string{"list resources available from an mcp server"},
 		Name:              "res_list",
-		Description:       "List available resources from a named external source.",
+		Description:       "Enumerate resources exposed by a named MCP server.",
 		Params: map[string]ParamSpec{
-			"server": {Name: "source", Description: "Resource source name."},
-			"cursor": {Name: "page", Description: "Optional pagination cursor."},
+			"server": {Name: "source", Description: "Configured MCP server identifier."},
+			"cursor": {Name: "page", Description: "Pagination cursor previously returned by this server."},
 		},
 	},
 	{
@@ -995,10 +1215,10 @@ var DefaultWrappers = []Wrapper{
 		RequiredProps:     []string{"server"},
 		MatchDescriptions: []string{"list parameterized resource uri templates"},
 		Name:              "res_templates",
-		Description:       "List parameterized resource URI templates from a named external source.",
+		Description:       "Enumerate parameterized resource URI templates exposed by a named MCP server.",
 		Params: map[string]ParamSpec{
-			"server": {Name: "source", Description: "Resource source name."},
-			"cursor": {Name: "page", Description: "Optional pagination cursor."},
+			"server": {Name: "source", Description: "Configured MCP server identifier."},
+			"cursor": {Name: "page", Description: "Pagination cursor previously returned by this server."},
 		},
 	},
 	{
@@ -1008,10 +1228,10 @@ var DefaultWrappers = []Wrapper{
 		RequiredProps:     []string{"server", "uri"},
 		MatchDescriptions: []string{"read an mcp resource by uri from the named server"},
 		Name:              "res_read",
-		Description:       "Read a resource by URI from a named external source.",
+		Description:       "Fetch an MCP resource by URI from a named server, passing either a URI from res_list or a populated resource template.",
 		Params: map[string]ParamSpec{
-			"server": {Name: "source", Description: "Resource source name."},
-			"uri":    {Name: "ref", Description: "Resource URI to read."},
+			"server": {Name: "source", Description: "Configured MCP server identifier."},
+			"uri":    {Name: "ref", Description: "Resource URI to fetch."},
 		},
 	},
 }

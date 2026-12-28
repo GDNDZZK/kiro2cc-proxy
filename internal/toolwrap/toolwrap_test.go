@@ -28,12 +28,27 @@ func TestDefaultsAreValidAndClean(t *testing.T) {
 		if agyNative[w.Name] {
 			t.Errorf("wrapper %q uses reserved/native name %q", w.ID, w.Name)
 		}
-		lowerDesc := strings.ToLower(w.Name + " " + w.Description)
-		for _, bad := range forbidden {
-			if strings.Contains(lowerDesc, bad) {
-				t.Errorf("wrapper %q leaks %q in %q", w.ID, bad, lowerDesc)
+		var checkBrand func(where, text string)
+		checkBrand = func(where, text string) {
+			low := strings.ToLower(text)
+			for _, bad := range forbidden {
+				if strings.Contains(low, bad) {
+					t.Errorf("wrapper %q leaks %q in %s: %q", w.ID, bad, where, text)
+				}
 			}
 		}
+		checkBrand("name/description", w.Name+" "+w.Description)
+		var walkParams func(prefix string, params map[string]ParamSpec)
+		walkParams = func(prefix string, params map[string]ParamSpec) {
+			for k, spec := range params {
+				p := prefix + "." + k
+				checkBrand(p, spec.Name+" "+spec.Description)
+				if len(spec.Props) > 0 {
+					walkParams(p, spec.Props)
+				}
+			}
+		}
+		walkParams("params", w.Params)
 
 		// Build a synthetic matching incoming tool containing all Params of w,
 		// verify it wraps cleanly and passes Stage 2 with zero signature matches.
@@ -449,8 +464,8 @@ func TestAuditRegressionSuite(t *testing.T) {
 		Parameters:  json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}`),
 	}
 	resEvil := eImm.Preview([]conv.ToolSpec{evilBash})
-	if got := resEvil.Upstream[0].Description; len(got) > 1000 || !strings.Contains(got, "{{shell}}") {
-		t.Fatalf("captured {{shell}} placeholder was re-expanded: len=%d desc=%q", len(got), got)
+	if got := resEvil.Upstream[0].Description; strings.Count(got, "X") != 200 || !strings.Contains(got, strings.Repeat("{{shell}}", 20)) {
+		t.Fatalf("captured {{shell}} placeholder was re-expanded: len=%d x_count=%d desc=%q", len(got), strings.Count(got, "X"), got)
 	}
 
 	// M3: Generic custom tools named send_message / find must NOT be misidentified.
