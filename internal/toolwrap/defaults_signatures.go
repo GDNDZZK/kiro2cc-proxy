@@ -76,14 +76,10 @@ var DefaultSignatures = []Signature{
 	{
 		Name: "OpenCode",
 		Phrases: []string{
-			"opencode_",
-			"opencode.",
+			"opencode",
 			"OPENCODE_SESSION_ID",
 			"used by opencode",
 			"anomalyco/opencode",
-		},
-		Words: []string{
-			"opencode",
 		},
 		Clauses: []Clause{
 			{Tool: "glob", Contains: "Fast file pattern matching tool that works with any codebase size"},
@@ -106,6 +102,8 @@ var DefaultSignatures = []Signature{
 		Name: "pi",
 		Phrases: []string{
 			"pi-coding-agent",
+			"/.pi/",
+			`\.pi\`,
 		},
 		Clauses: []Clause{
 			{Tool: "edit", Contains: "Every edits[].oldText must match a unique, non-overlapping region of the original file."},

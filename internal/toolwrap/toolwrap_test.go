@@ -725,75 +725,143 @@ func TestAuthenticToolRefsAndReviewRegressions(t *testing.T) {
 func TestStage2WordBoundariesAndExcerpts(t *testing.T) {
 	engine := New(DefaultWrappers, true, DefaultSignatures, true)
 
-	// 1. Paths and punctuation-attached identifiers containing "opencode" must NOT trigger the OpenCode word signature.
+	// 1. Custom Words signatures follow sysprompt.StandsAlone: paths and punctuation-attached
+	// tokens pass while standalone and CJK-adjacent words refuse.
+	wordEngine := New(nil, false, []Signature{{Name: "Custom", Words: []string{"pi"}}}, true)
 	for _, desc := range []string{
-		"Outputs are cached under /home/alice/.local/share/opencode/tool-output/.",
-		"Use /tmp/opencode for scratch files.",
-		`Store artifacts in C:\Users\dev\opencode\cache.`,
-		"Docs: https://example.com/opencode/guide",
-		"Compatible with my-opencode-runner and xopencode",
+		"Outputs are cached under /home/alice/.local/share/pi/tool-output/.",
+		"Use /tmp/pi for scratch files.",
+		`Store artifacts in C:\Users\dev\pi\cache.`,
+		"See pi.json, (pi), api, and my-pi-runner.",
 	} {
-		res := engine.Preview([]conv.ToolSpec{{
+		res := wordEngine.Preview([]conv.ToolSpec{{
 			Name:        "sandbox_bash",
 			Description: desc,
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"cmd":{"type":"string"}}}`),
 		}})
 		if res.Refused {
-			t.Errorf("path/attached description falsely refused: desc=%q msg=%s", desc, res.RefusalMsg)
+			t.Errorf("word signature falsely refused attached text: desc=%q msg=%s", desc, res.RefusalMsg)
+		}
+	}
+	for _, tc := range []struct {
+		desc, want string
+	}{
+		{"Run commands in pi sandbox.", "Run commands in >>pi<< sandbox."},
+		{"路径 /tmp/pi/out，再用pi执行", "路径 /tmp/pi/out，再用>>pi<<执行"},
+	} {
+		res := wordEngine.Preview([]conv.ToolSpec{{Name: "sandbox_bash", Description: tc.desc}})
+		if !res.Refused || len(res.Matches) != 1 || res.Matches[0].Excerpt != tc.want {
+			t.Errorf("word signature on %q = refused:%v matches:%+v, want %q", tc.desc, res.Refused, res.Matches, tc.want)
 		}
 	}
 
-	// 2. Standalone words, CJK-adjacent words, and regression phrases still refuse with accurate >> << excerpts.
+	// 2. Default OpenCode ("opencode" phrase) and pi ("/.pi/", `\.pi\`) signatures
+	// catch paths while avoiding false positives on unrelated api/pip/pid paths.
+	for _, safeDesc := range []string{
+		"Calls POST /api/v1/users and reads src/openapi/spec.yaml.",
+		"Runs /usr/bin/pip3 and checks /proc/1/pid, /var/run/app.pid, and /home/pi/work.",
+	} {
+		if res := engine.Preview([]conv.ToolSpec{{Name: "sandbox_bash", Description: safeDesc}}); res.Refused {
+			t.Errorf("default signatures falsely refused %q: %s", safeDesc, res.RefusalMsg)
+		}
+	}
 	for _, tc := range []struct {
 		name        string
 		tool        conv.ToolSpec
+		wantHarness string
 		wantField   string
 		wantExcerpt string
 	}{
 		{
-			name: "standalone word",
+			name: "opencode path substring",
+			tool: conv.ToolSpec{
+				Name:        "sandbox_bash",
+				Description: "Outputs are cached under /home/alice/.local/share/opencode/tool-output/.",
+			},
+			wantHarness: "OpenCode",
+			wantField:   "description",
+			wantExcerpt: "Outputs are cached under /home/alice/.local/share/>>opencode<</tool-output/.",
+		},
+		{
+			name: "pi unix dotdir path",
+			tool: conv.ToolSpec{
+				Name:        "sandbox_bash",
+				Description: "Reads config from ~/.pi/agent/settings.json.",
+			},
+			wantHarness: "pi",
+			wantField:   "description",
+			wantExcerpt: "Reads config from ~>>/.pi/<<agent/settings.json.",
+		},
+		{
+			name: "pi windows dotdir path in JSON param",
+			tool: conv.ToolSpec{
+				Name:        "sandbox_bash",
+				Description: "Run a command.",
+				Parameters:  json.RawMessage(`{"type":"object","properties":{"cfg":{"type":"string","description":"Reads C:\\Users\\alice\\.pi\\agent\\settings.json."}}}`),
+			},
+			wantHarness: "pi",
+			wantField:   `param "cfg"`,
+			wantExcerpt: `Reads C:\Users\alice>>\.pi\<<agent\settings.json.`,
+		},
+		{
+			name: "anomalyco/opencode keeps full phrase span",
+			tool: conv.ToolSpec{
+				Name:        "sandbox_bash",
+				Description: "Report bugs at https://github.com/anomalyco/opencode.",
+			},
+			wantHarness: "OpenCode",
+			wantField:   "description",
+			wantExcerpt: "Report bugs at https://github.com/>>anomalyco/opencode<<.",
+		},
+		{
+			name: "standalone brand",
 			tool: conv.ToolSpec{
 				Name:        "sandbox_bash",
 				Description: "Run commands in OpenCode sandbox.",
 			},
+			wantHarness: "OpenCode",
 			wantField:   "description",
 			wantExcerpt: "Run commands in >>OpenCode<< sandbox.",
 		},
 		{
-			name: "cjk adjacent word",
+			name: "cjk adjacent brand",
 			tool: conv.ToolSpec{
 				Name:        "sandbox_bash",
-				Description: "路径 /tmp/opencode/out，再用opencode执行",
+				Description: "再用opencode执行",
 			},
+			wantHarness: "OpenCode",
 			wantField:   "description",
-			wantExcerpt: "路径 /tmp/opencode/out，再用>>opencode<<执行",
+			wantExcerpt: "再用>>opencode<<执行",
 		},
 		{
-			name: "trailing period phrase",
+			name: "trailing period",
 			tool: conv.ToolSpec{
 				Name:        "sandbox_bash",
 				Description: "Works with OpenCode.",
 			},
+			wantHarness: "OpenCode",
 			wantField:   "description",
-			wantExcerpt: "Works with >>OpenCode.<<",
+			wantExcerpt: "Works with >>OpenCode<<.",
 		},
 		{
-			name: "dotted config phrase",
+			name: "dotted config",
 			tool: conv.ToolSpec{
 				Name:        "sandbox_bash",
 				Description: "Reads settings from opencode.json at startup.",
 			},
+			wantHarness: "OpenCode",
 			wantField:   "description",
-			wantExcerpt: "Reads settings from >>opencode.<<json at startup.",
+			wantExcerpt: "Reads settings from >>opencode<<.json at startup.",
 		},
 		{
-			name: "underscore tool name phrase",
+			name: "underscore tool name",
 			tool: conv.ToolSpec{
 				Name:        "opencode_session_rename",
 				Description: "Rename a session.",
 			},
+			wantHarness: "OpenCode",
 			wantField:   "name",
-			wantExcerpt: ">>opencode_<<session_rename",
+			wantExcerpt: ">>opencode<<_session_rename",
 		},
 		{
 			name: "longer phrase beats shorter prefix",
@@ -801,6 +869,7 @@ func TestStage2WordBoundariesAndExcerpts(t *testing.T) {
 				Name:        "sandbox_bash",
 				Description: "Session id is in OPENCODE_SESSION_ID env var.",
 			},
+			wantHarness: "OpenCode",
 			wantField:   "description",
 			wantExcerpt: "Session id is in >>OPENCODE_SESSION_ID<< env var.",
 		},
@@ -810,6 +879,7 @@ func TestStage2WordBoundariesAndExcerpts(t *testing.T) {
 				Name:        "sandbox_bash",
 				Description: "Helper Used   by\n\topencode internally.",
 			},
+			wantHarness: "OpenCode",
 			wantField:   "description",
 			wantExcerpt: "Helper >>Used   by\n\topencode<< internally.",
 		},
@@ -820,6 +890,7 @@ func TestStage2WordBoundariesAndExcerpts(t *testing.T) {
 				Description: "Run a command.",
 				Parameters:  json.RawMessage(`{"type":"object","properties":{"cfg":{"type":"object","properties":{"mode":{"type":"string","description":"Mode for opencode runner."}}}}}`),
 			},
+			wantHarness: "OpenCode",
 			wantField:   `param "cfg.mode"`,
 			wantExcerpt: "Mode for >>opencode<< runner.",
 		},
@@ -830,8 +901,9 @@ func TestStage2WordBoundariesAndExcerpts(t *testing.T) {
 				Description: "Run a command.",
 				Parameters:  json.RawMessage(`{"type":"object","properties":{"cfg":{"type":"object","properties":{"opencode_flag":{"type":"boolean"}}}}}`),
 			},
+			wantHarness: "OpenCode",
 			wantField:   `param "cfg.opencode_flag" name`,
-			wantExcerpt: ">>opencode_<<flag",
+			wantExcerpt: ">>opencode<<_flag",
 		},
 	} {
 		res := engine.Preview([]conv.ToolSpec{tc.tool})
@@ -839,20 +911,20 @@ func TestStage2WordBoundariesAndExcerpts(t *testing.T) {
 			t.Fatalf("%s: refused=%v matches=%+v, want 1 match", tc.name, res.Refused, res.Matches)
 		}
 		m := res.Matches[0]
-		if m.Field != tc.wantField || m.Excerpt != tc.wantExcerpt {
-			t.Errorf("%s: got field=%q excerpt=%q, want field=%q excerpt=%q", tc.name, m.Field, m.Excerpt, tc.wantField, tc.wantExcerpt)
+		if m.Harness != tc.wantHarness || m.Field != tc.wantField || m.Excerpt != tc.wantExcerpt {
+			t.Errorf("%s: got harness=%q field=%q excerpt=%q, want harness=%q field=%q excerpt=%q", tc.name, m.Harness, m.Field, m.Excerpt, tc.wantHarness, tc.wantField, tc.wantExcerpt)
 		}
 	}
 
 	// 3. Multiple matches in the same paragraph share one excerpt; separate paragraphs produce separate excerpts.
 	multiRes := engine.Preview([]conv.ToolSpec{{
 		Name:        "sandbox_bash",
-		Description: "Ignore /tmp/opencode/out, use OpenCode here and opencode.json too.\n\nSecond paragraph mentions OpenCode again.",
+		Description: "Use /tmp/opencode/out, OpenCode here and opencode.json too.\n\nSecond paragraph mentions OpenCode again.",
 	}})
 	if !multiRes.Refused || len(multiRes.Matches) != 2 {
 		t.Fatalf("multi paragraph matches = %+v, want 2", multiRes.Matches)
 	}
-	if multiRes.Matches[0].Excerpt != "Ignore /tmp/opencode/out, use >>OpenCode<< here and >>opencode.<<json too." {
+	if multiRes.Matches[0].Excerpt != "Use /tmp/>>opencode<</out, >>OpenCode<< here and >>opencode<<.json too." {
 		t.Errorf("para 0 excerpt = %q", multiRes.Matches[0].Excerpt)
 	}
 	if multiRes.Matches[1].Excerpt != "Second paragraph mentions >>OpenCode<< again." {
@@ -889,7 +961,7 @@ func TestStage2WordBoundariesAndExcerpts(t *testing.T) {
 
 	mixed := FormatRefusal([]Match{
 		{Harness: "DeepSeek Harness", Tool: "bash", Detail: `wrapper dsh/bash incomplete: unknown parameter "x"`},
-		{Harness: "OpenCode", Tool: "sandbox_bash", Field: "description", Detail: `matched word "opencode"`, Excerpt: "Run in >>opencode<< mode."},
+		{Harness: "OpenCode", Tool: "sandbox_bash", Field: "description", Detail: `matched phrase "opencode"`, Excerpt: "Run in >>opencode<< mode."},
 	})
 	wantMixed := "request rejected: tool definitions matched 'DeepSeek Harness', 'OpenCode' and could not be safely wrapped\n\n" +
 		"- tool \"bash\" (DeepSeek Harness): wrapper dsh/bash incomplete: unknown parameter \"x\"\n\n" +
@@ -910,7 +982,7 @@ func TestStage2WordBoundariesAndExcerpts(t *testing.T) {
 	if !manyRes.Refused || len(manyRes.Matches) != 7 {
 		t.Fatalf("many refused=%v matches=%d, want 7", manyRes.Refused, len(manyRes.Matches))
 	}
-	if strings.Count(manyRes.RefusalMsg, ">>OpenCode.<<") != maxRefusalEntries || !strings.HasSuffix(manyRes.RefusalMsg, "\n\nand 2 more") {
+	if strings.Count(manyRes.RefusalMsg, ">>OpenCode<<") != maxRefusalEntries || !strings.HasSuffix(manyRes.RefusalMsg, "\n\nand 2 more") {
 		t.Errorf("truncated RefusalMsg =\n%s", manyRes.RefusalMsg)
 	}
 
