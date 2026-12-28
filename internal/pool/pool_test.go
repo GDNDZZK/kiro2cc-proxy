@@ -637,3 +637,51 @@ func TestPickResetRoutingBiasAndPriorityPrecedence(t *testing.T) {
 	}
 	got.Release()
 }
+
+func TestPickPreferRanking(t *testing.T) {
+	dir := t.TempDir()
+	p, err := New(Config{
+		TurnsPerAccount: 8,
+		Log:             slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	a, err := p.Add(AccountConfig{ID: "a", Name: "a", Home: filepath.Join(dir, "a")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := p.Add(AccountConfig{ID: "b", Name: "b", Home: filepath.Join(dir, "b")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	high, err := p.Add(AccountConfig{ID: "high", Name: "high", Home: filepath.Join(dir, "high")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.SetRouting(1, false, nil)
+	b.SetRouting(1, false, nil)
+	high.SetRouting(2, false, nil)
+
+	// Same priority: preferred account strictly beats non-preferred across session hashes.
+	prefer := map[string]bool{b.ID(): true}
+	excludeHigh := map[string]bool{high.ID(): true}
+	for i := range 30 {
+		got, err := p.PickPrefer(fmt.Sprintf("u\x00%d", i), GroupGemini, excludeHigh, nil, prefer)
+		if err != nil || got != b {
+			t.Fatalf("PickPrefer(%d) = %v, %v; want preferred b", i, got, err)
+		}
+		got.Release()
+	}
+
+	// Higher priority strictly beats preferred lower-priority account.
+	for i := range 20 {
+		got, err := p.PickPrefer(fmt.Sprintf("u\x00%d", i), GroupGemini, nil, nil, prefer)
+		if err != nil || got != high {
+			t.Fatalf("PickPrefer priority(%d) = %v, %v; want higher-priority high (not preferred b)", i, got, err)
+		}
+		got.Release()
+	}
+}

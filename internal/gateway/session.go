@@ -88,9 +88,12 @@ func (g *Gateway) start(ctx context.Context, r *run) (*activeTurn, *attemptFailu
 			if ctx.Err() != nil {
 				return nil, g.cancelledOn(snap.Account, snap.SessionID)
 			}
-			// A new session on the same account: only a failure moves a
-			// conversation to another.
-			r.pin = snap.Account
+			// A new session on the same account when its tools remain
+			// compatible; if tool-affinity routing rejects the new toolset on
+			// snap.Account, let startFresh pick a compatible account (or 503).
+			if g.accountCompatibleWithTools(snap.Account, r.toolFeatures) {
+				r.pin = snap.Account
+			}
 			return g.startFresh(ctx, r, ReplayToolsChanged)
 		}
 		if at := g.tryContinue(ctx, snap, r); at != nil {
@@ -400,6 +403,8 @@ func (g *Gateway) claimSession(ctx context.Context, snap snapshot, account *pool
 		if live {
 			g.mu.Lock()
 			sess.toolPlan = r.toolPlan
+			sess.hasToolFeatures = true
+			sess.toolFeatures = r.toolFeatures
 			g.mu.Unlock()
 			return at, nil
 		}
@@ -439,6 +444,7 @@ func (g *Gateway) reopen(ctx context.Context, sess *session, r *run) error {
 		sess.binding.Close()
 	}
 	sess.proc, sess.binding, sess.known, sess.toolPlan = proc, binding, toolNames(tools), r.toolPlan
+	sess.hasToolFeatures, sess.toolFeatures = true, r.toolFeatures
 	g.mu.Unlock()
 	return nil
 }
@@ -447,6 +453,7 @@ func (g *Gateway) reopen(ctx context.Context, sess *session, r *run) error {
 // model and replays the transcript; reason says why, when it has history.
 // Accounts that fail to open one are skipped.
 func (g *Gateway) startFresh(ctx context.Context, r *run, reason ReplayReason) (*activeTurn, *attemptFailure) {
+	defer g.releaseAffinity(r)
 	if r.pin != "" {
 		if failure := g.pinnedFailure(r); failure != nil {
 			return nil, failure
@@ -504,6 +511,7 @@ func (g *Gateway) startFresh(ctx context.Context, r *run, reason ReplayReason) (
 			return nil, &attemptFailure{err: &conv.Error{Kind: conv.ErrUnknownModel, Message: fmt.Sprintf("model %q is currently unavailable", r.req.Model)}}
 		}
 		if _, _, ok := slugOn(account, r); !ok {
+			g.releaseAffinity(r)
 			account.Release()
 			r.exclude[account.ID()] = true
 			lacking = append(lacking, account.Name())
@@ -516,12 +524,14 @@ func (g *Gateway) startFresh(ctx context.Context, r *run, reason ReplayReason) (
 			// unused session is closed when idle.
 			slug, tier, ok := slugOn(account, r)
 			if !ok {
+				g.releaseAffinity(r)
 				g.releaseClaim(at)
 				r.exclude[account.ID()] = true
 				lacking = append(lacking, account.Name())
 				continue
 			}
 			if !g.allowsAccount(r, account.ID()) {
+				g.releaseAffinity(r)
 				g.releaseClaim(at)
 				if r.pin != "" {
 					return nil, g.accountFailure(r.pin, newAccountError("the account holding this conversation is unavailable", true, fmt.Errorf("account %s is not allowed for this key", account.ID())))
@@ -530,6 +540,7 @@ func (g *Gateway) startFresh(ctx context.Context, r *run, reason ReplayReason) (
 				continue
 			}
 			if err := account.Available(r.group); err != nil {
+				g.releaseAffinity(r)
 				g.releaseClaim(at)
 				if r.pin != "" {
 					return nil, g.accountFailure(r.pin, unavailableError(account, r, err))
@@ -542,12 +553,14 @@ func (g *Gateway) startFresh(ctx context.Context, r *run, reason ReplayReason) (
 				r.mode, r.replayReason = ModeReplay, reason
 			}
 			if ctx.Err() != nil {
+				g.releaseAffinity(r)
 				g.releaseClaim(at)
 				return nil, g.cancelledOn(account.ID(), at.sess.id)
 			}
 			g.launch(at, account, r, slug, tier, freshPrompt(r.t, r.toolPlan), 0)
 			return at, nil
 		}
+		g.releaseAffinity(r)
 		account.Release()
 		var limitErr *conv.Error
 		if errors.As(err, &limitErr) {
@@ -646,12 +659,35 @@ func (g *Gateway) tryPickAccount(r *run) (*pool.Account, error) {
 	if exclude == nil {
 		exclude = map[string]bool{}
 	}
+	cfg := g.toolAffinityConfig()
+	var prefer map[string]bool
+	var now time.Time
+	if cfg.Enabled {
+		prefer = map[string]bool{}
+		now = g.now()
+	}
 	for _, account := range g.pool.Accounts() {
-		if !g.allowsAccount(r, account.ID()) || (r.pin != "" && account.ID() != r.pin) {
-			exclude[account.ID()] = true
+		id := account.ID()
+		if !g.allowsAccount(r, id) || (r.pin != "" && id != r.pin) {
+			exclude[id] = true
+			continue
+		}
+		if cfg.Enabled && !exclude[id] {
+			compat, pref := g.evaluateAccountAffinityLocked(id, r.toolFeatures, cfg, now)
+			if !compat {
+				exclude[id] = true
+			} else if pref {
+				prefer[id] = true
+			}
 		}
 	}
-	return g.pool.Pick(sessionAffinity(r.user, r.t), r.group, exclude, idle)
+	account, err := g.pool.PickPrefer(sessionAffinity(r.user, r.t), r.group, exclude, idle, prefer)
+	if err == nil && cfg.Enabled {
+		res := &affinityReservation{accountID: account.ID(), features: r.toolFeatures}
+		g.pendingAffinity[account.ID()] = append(g.pendingAffinity[account.ID()], res)
+		r.affinityRes = res
+	}
+	return account, err
 }
 
 // sessionAffinity keys rendezvous account selection by API key and the
@@ -727,6 +763,13 @@ func (g *Gateway) launch(at *activeTurn, account *pool.Account, r *run, slug, ti
 	g.mu.Lock()
 	at.account, at.choice, at.slug, at.tier, at.consuming, at.baseSteps, at.started = account, r.choice(), slug, tier, true, baseSteps, time.Now()
 	at.usageSteps = baseSteps
+	at.sess.hasToolFeatures = true
+	at.sess.toolFeatures = r.toolFeatures
+	if r.affinityRes != nil {
+		g.releaseAffinityLocked(r.affinityRes)
+		r.affinityRes = nil
+	}
+	g.recordToolAffinityLocked(account.ID(), r.toolFeatures)
 	account.BeginRun(at, at.started)
 	at.turn = at.sess.proc.RunTurn(agy.TurnSpec{SessionID: at.sess.id, Model: slug, Prompt: prompt})
 	at.sess.lastUsed = time.Now()
@@ -835,6 +878,8 @@ func (g *Gateway) pickParkedForAccount(r *run) *activeTurn {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	cfg := g.toolAffinityConfig()
+	now := g.now()
 	var victim *activeTurn
 	victimPrio := 0
 	for _, sess := range g.sessions {
@@ -845,6 +890,11 @@ func (g *Gateway) pickParkedForAccount(r *run) *activeTurn {
 		prio, ok := eligible[sess.account.ID()]
 		if !ok {
 			continue
+		}
+		if cfg.Enabled {
+			if compat, _ := g.evaluateAccountAffinityLocked(sess.account.ID(), r.toolFeatures, cfg, now); !compat {
+				continue
+			}
 		}
 		if victim == nil || prio > victimPrio || (prio == victimPrio && olderParked(at, victim)) {
 			victim, victimPrio = at, prio

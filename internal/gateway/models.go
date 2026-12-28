@@ -317,7 +317,7 @@ func (g *Gateway) hasOtherAccount(r *run, id string) bool {
 		if account.ID() == id {
 			continue
 		}
-		if _, _, ok := slugOn(account, r); ok && account.Available(r.group) == nil {
+		if _, _, ok := slugOn(account, r); ok && account.Available(r.group) == nil && g.accountCompatibleWithTools(account.ID(), r.toolFeatures) {
 			return true
 		}
 	}

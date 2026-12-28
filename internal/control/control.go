@@ -97,6 +97,15 @@ type Settings struct {
 	RefuseHarnessTools bool                 `json:"refuse_harness_tools"`
 	ToolWrappers       []toolwrap.Wrapper   `json:"tool_wrappers"`
 	ToolSignatures     []toolwrap.Signature `json:"tool_signatures"`
+	// ToolAffinityRouting keeps sessions with dissimilar post-wrap toolsets on
+	// separate accounts (rejecting as unavailable when no account matches).
+	ToolAffinityRouting bool `json:"tool_affinity_routing"`
+	// ToolAffinityMinSimilarity is the minimum tool-count Jaccard similarity
+	// (0.05..1.0) required to share an account when ToolAffinityRouting is on.
+	ToolAffinityMinSimilarity float64 `json:"tool_affinity_min_similarity"`
+	// ToolAffinityWindow is a Go duration ("30m", or "0s" for live sessions
+	// only) for how long an account remembers recently served toolsets.
+	ToolAffinityWindow string `json:"tool_affinity_window"`
 	// FallbackProxy carries the traffic of accounts without their own
 	// proxy ("" = none).
 	FallbackProxy string `json:"fallback_proxy"`
@@ -155,15 +164,17 @@ func DefaultSettings() Settings {
 	return Settings{TurnsPerAccount: 8, SnapshotTTL: "24h", SessionIdleClose: "5m", ParkTTL: "5m", LogLevel: "info", RetentionDays: 90, CaptureResponseMiB: 4,
 		RefuseHarnessPrompts: true, RefuseLowToolCount: true, MinTools: 4, WrapHarnessTools: true, RefuseHarnessTools: true, RiskControl: true, FlaggedPromptRetentionDays: 30,
 		RiskBanThreshold: 2, RiskBanDuration: "24h",
-		EgressRules:             slices.Clone(egress.DefaultRules),
-		Prices:                  slices.Clone(usage.DefaultPrices),
-		HarnessSignatures:       slices.Clone(sysprompt.DefaultSignatures),
-		ToolWrappers:            toolwrap.CloneWrappers(toolwrap.DefaultWrappers),
-		ToolSignatures:          toolwrap.CloneSignatures(toolwrap.DefaultSignatures),
-		WarmupModels:            map[string]string{},
-		ResetRoutingStartHours:  72,
-		ResetRoutingMaxWeight:   5,
-		ResetRoutingStopPercent: 10}
+		EgressRules:               slices.Clone(egress.DefaultRules),
+		Prices:                    slices.Clone(usage.DefaultPrices),
+		HarnessSignatures:         slices.Clone(sysprompt.DefaultSignatures),
+		ToolWrappers:              toolwrap.CloneWrappers(toolwrap.DefaultWrappers),
+		ToolSignatures:            toolwrap.CloneSignatures(toolwrap.DefaultSignatures),
+		ToolAffinityMinSimilarity: 0.5,
+		ToolAffinityWindow:        "30m",
+		WarmupModels:              map[string]string{},
+		ResetRoutingStartHours:    72,
+		ResetRoutingMaxWeight:     5,
+		ResetRoutingStopPercent:   10}
 }
 
 var logLevels = map[string]slog.Level{"debug": slog.LevelDebug, "info": slog.LevelInfo, "warn": slog.LevelWarn, "error": slog.LevelError}
@@ -176,6 +187,8 @@ const (
 	minResetRoutingMaxWeight   = 2
 	maxResetRoutingMaxWeight   = 20
 	maxResetRoutingStopPercent = 50
+	minToolAffinitySimilarity  = 0.05
+	maxToolAffinityWindow      = 7 * 24 * time.Hour
 )
 
 func (s Settings) validate() error {
@@ -233,6 +246,13 @@ func (s Settings) validate() error {
 	if err := toolwrap.ValidateSignatures(s.ToolSignatures); err != nil {
 		return err
 	}
+	if !(s.ToolAffinityMinSimilarity >= minToolAffinitySimilarity && s.ToolAffinityMinSimilarity <= 1) {
+		return errors.New("tool_affinity_min_similarity must be between 0.05 and 1")
+	}
+	affWin, err := time.ParseDuration(s.ToolAffinityWindow)
+	if err != nil || affWin < 0 || affWin > maxToolAffinityWindow {
+		return errors.New("tool_affinity_window must be a duration between 0s and 168h")
+	}
 	if s.MinTools < 0 || s.MinTools > maxMinTools {
 		return fmt.Errorf("min_tools must be between 0 and %d", maxMinTools)
 	}
@@ -258,6 +278,17 @@ func (s Settings) PoolResetRouting() pool.ResetRouting {
 		StartHours:  s.ResetRoutingStartHours,
 		MaxWeight:   s.ResetRoutingMaxWeight,
 		StopPercent: s.ResetRoutingStopPercent,
+	}
+}
+
+// ToolAffinityConfig projects the post-wrap tool-affinity routing settings for
+// the gateway.
+func (s Settings) ToolAffinityConfig() gateway.ToolAffinityConfig {
+	win, _ := time.ParseDuration(s.ToolAffinityWindow)
+	return gateway.ToolAffinityConfig{
+		Enabled:       s.ToolAffinityRouting,
+		MinSimilarity: s.ToolAffinityMinSimilarity,
+		Window:        win,
 	}
 }
 
@@ -606,6 +637,7 @@ func (c *Control) UpdateSettings(ctx context.Context, s Settings) error {
 	c.cfg.Gateway.SetHarnessPrompts(s.HarnessSignatures, s.RefuseHarnessPrompts)
 	c.cfg.Gateway.SetMinTools(s.MinTools, s.RefuseLowToolCount)
 	c.cfg.Gateway.SetToolWrap(s.ToolWrappers, s.WrapHarnessTools, s.ToolSignatures, s.RefuseHarnessTools)
+	c.cfg.Gateway.SetToolAffinity(s.ToolAffinityConfig())
 	c.cfg.Flags.SetEnabled(s.RiskControl)
 	c.cfg.Level.Set(s.Level())
 	c.cfg.Recorder.SetPrices(s.Prices)

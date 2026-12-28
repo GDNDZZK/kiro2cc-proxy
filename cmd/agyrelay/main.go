@@ -180,6 +180,7 @@ func runServe(args []string) error {
 		RefuseHarnessTools:   settings.RefuseHarnessTools,
 		ToolWrappers:         settings.ToolWrappers,
 		ToolSignatures:       settings.ToolSignatures,
+		ToolAffinity:         settings.ToolAffinityConfig(),
 		Log:                  log.With("component", "gateway"),
 	})
 	if err != nil {

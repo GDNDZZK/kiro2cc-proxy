@@ -2619,3 +2619,51 @@ func TestToolReferencesAPIAndBuiltinStatic(t *testing.T) {
 		}
 	}
 }
+
+func TestToolAffinitySettingsValidation(t *testing.T) {
+	e := newEnv(t)
+	if err := SetPassword(context.Background(), e.st, testPassword); err != nil {
+		t.Fatal(err)
+	}
+	c := e.client("203.0.113.1")
+	c.login(testPassword)
+
+	r := c.do("GET", "/admin/api/settings", nil, nil)
+	if r.status != http.StatusOK {
+		t.Fatalf("GET settings = %d %s", r.status, r.raw)
+	}
+	if r.body["tool_affinity_routing"] != false || r.body["tool_affinity_min_similarity"] != 0.5 || r.body["tool_affinity_window"] != "30m" {
+		t.Fatalf("defaults = routing:%v sim:%v win:%v", r.body["tool_affinity_routing"], r.body["tool_affinity_min_similarity"], r.body["tool_affinity_window"])
+	}
+
+	base := maps.Clone(r.body)
+	delete(base, "defaults")
+
+	// Valid enable + 0s window.
+	okPut := maps.Clone(base)
+	okPut["tool_affinity_routing"] = true
+	okPut["tool_affinity_min_similarity"] = 0.75
+	okPut["tool_affinity_window"] = "0s"
+	if rr := c.do("PUT", "/admin/api/settings", okPut, nil); rr.status != http.StatusOK {
+		t.Fatalf("valid affinity PUT = %d %s, want 200", rr.status, rr.raw)
+	}
+	if s := e.ctl.Settings(); !s.ToolAffinityRouting || s.ToolAffinityMinSimilarity != 0.75 || s.ToolAffinityWindow != "0s" {
+		t.Fatalf("saved affinity = %+v", s)
+	}
+
+	// Out-of-range similarity and negative window rejected.
+	for _, sim := range []float64{0, 0.01, 1.5} {
+		bad := maps.Clone(base)
+		bad["tool_affinity_min_similarity"] = sim
+		if rr := c.do("PUT", "/admin/api/settings", bad, nil); rr.status != http.StatusBadRequest {
+			t.Fatalf("sim=%v status=%d, want 400", sim, rr.status)
+		}
+	}
+	for _, win := range []string{"-1m", "notaduration", "200h"} {
+		bad := maps.Clone(base)
+		bad["tool_affinity_window"] = win
+		if rr := c.do("PUT", "/admin/api/settings", bad, nil); rr.status != http.StatusBadRequest {
+			t.Fatalf("win=%q status=%d, want 400", win, rr.status)
+		}
+	}
+}

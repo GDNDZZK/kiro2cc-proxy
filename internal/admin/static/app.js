@@ -1073,6 +1073,9 @@ views.settings = (container, openTopic) => {
 
     const wrapHarnessTools = h("input", { type: "checkbox", checked: s.wrap_harness_tools });
     const refuseHarnessTools = h("input", { type: "checkbox", checked: s.refuse_harness_tools });
+    const toolAffinityRouting = h("input", { type: "checkbox", checked: s.tool_affinity_routing });
+    const toolAffinityMinSim = h("input", { type: "number", min: 0.05, max: 1, step: 0.05, value: s.tool_affinity_min_similarity });
+    const toolAffinityWindow = h("input", { value: s.tool_affinity_window, pattern: "[0-9hms.]+" });
     const jsonSettingArea = (saved, defaults, invalidErr, rows = 14) => {
       const area = h("textarea", { rows, spellcheck: "false", class: "tools-full-area" });
       const savedStr = signaturesJSON(saved);
@@ -1111,6 +1114,9 @@ views.settings = (container, openTopic) => {
           refuse_harness_prompts: refuseHarness.checked, harness_signatures: readSignatures(),
           refuse_low_tool_count: refuseLowToolCount.checked, min_tools: Number(minTools.value),
           wrap_harness_tools: wrapHarnessTools.checked, refuse_harness_tools: refuseHarnessTools.checked,
+          tool_affinity_routing: toolAffinityRouting.checked,
+          tool_affinity_min_similarity: Number(toolAffinityMinSim.value),
+          tool_affinity_window: toolAffinityWindow.value.trim(),
           ...(toolWrappersEd.dirty() ? { tool_wrappers: toolWrappersEd.read() } : {}),
           ...(toolSignaturesEd.dirty() ? { tool_signatures: toolSignaturesEd.read() } : {}),
           fallback_proxy: fallback.value.trim(), allow_direct: direct.checked, egress_rules: ruleLines(egressRules.value),
@@ -1192,6 +1198,12 @@ views.settings = (container, openTopic) => {
         h("p", { class: "muted" }, t("settings.tools.note")),
         h("div", { class: "row tools-launch-row" },
           h("a", { class: "button-link", href: "#tools" }, t("settings.tools.open_editor"))),
+        h("h3", {}, t("settings.tools.affinity")),
+        h("div", { class: "row" },
+          h("span", { class: "with-reset" }, h("label", { class: "check" }, toolAffinityRouting, t("settings.tools.affinity.enable")), resetButton(toolAffinityRouting, d.tool_affinity_routing)),
+          h("label", {}, t("settings.tools.affinity.min_sim"), withReset(toolAffinityMinSim, d.tool_affinity_min_similarity)),
+          h("label", {}, t("settings.tools.affinity.window"), withReset(toolAffinityWindow, d.tool_affinity_window))),
+        h("p", { class: "muted" }, t("settings.tools.affinity.note")),
         h("h3", {}, t("settings.tools.wrappers")),
         toolWrappersEd.area,
         h("div", { class: "row tools-reset-row" }, toolWrappersEd.reset),

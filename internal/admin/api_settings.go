@@ -55,12 +55,15 @@ func (h *Handler) putSettings(w http.ResponseWriter, r *http.Request) {
 	// Pre-populate only scalar defaults for omitted fields; slice fields MUST
 	// stay nil so json.Decode never mutates live slices or inherits old rows.
 	s := control.Settings{
-		WrapHarnessTools:        cur.WrapHarnessTools,
-		RefuseHarnessTools:      cur.RefuseHarnessTools,
-		ResetRouting:            cur.ResetRouting,
-		ResetRoutingStartHours:  cur.ResetRoutingStartHours,
-		ResetRoutingMaxWeight:   cur.ResetRoutingMaxWeight,
-		ResetRoutingStopPercent: cur.ResetRoutingStopPercent,
+		WrapHarnessTools:          cur.WrapHarnessTools,
+		RefuseHarnessTools:        cur.RefuseHarnessTools,
+		ToolAffinityRouting:       cur.ToolAffinityRouting,
+		ToolAffinityMinSimilarity: cur.ToolAffinityMinSimilarity,
+		ToolAffinityWindow:        cur.ToolAffinityWindow,
+		ResetRouting:              cur.ResetRouting,
+		ResetRoutingStartHours:    cur.ResetRoutingStartHours,
+		ResetRoutingMaxWeight:     cur.ResetRoutingMaxWeight,
+		ResetRoutingStopPercent:   cur.ResetRoutingStopPercent,
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()

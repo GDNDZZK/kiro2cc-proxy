@@ -350,10 +350,11 @@ const (
 )
 
 type rankedAccount struct {
-	account  *Account
-	priority int
-	weight   float64
-	hash     uint64
+	account   *Account
+	priority  int
+	preferred bool
+	weight    float64
+	hash      uint64
 }
 
 // Pick reserves a turn slot on the best account for session and the model's
@@ -364,6 +365,17 @@ type rankedAccount struct {
 // the same priority) when every eligible account is full. The caller must
 // Release the slot.
 func (p *Pool) Pick(session, group string, exclude map[string]bool, idle map[string]IdleSessions) (*Account, error) {
+	return p.PickPrefer(session, group, exclude, idle, nil)
+}
+
+// PickPrefer behaves like Pick, additionally ranking accounts present in prefer
+// ahead of non-preferred accounts of the same priority (priority > preferred >
+// weighted rendezvous). When prefer is non-empty, each priority tier tries
+// preferred accounts (free slot, then idle-session eviction) before touching a
+// non-preferred account, so repeated sessions with a compatible toolset stay
+// clustered instead of spilling onto unused accounts while preferred accounts
+// are only holding idle sessions.
+func (p *Pool) PickPrefer(session, group string, exclude map[string]bool, idle map[string]IdleSessions, prefer map[string]bool) (*Account, error) {
 	accounts := p.Accounts()
 	now := p.now()
 	routing := p.ResetRouting()
@@ -375,11 +387,16 @@ func (p *Pool) Pick(session, group string, exclude map[string]bool, idle map[str
 		}
 		prio, weight := a.routingRank(group, routing, now)
 		ranked = append(ranked, rankedAccount{
-			account:  a,
-			priority: prio,
-			weight:   weight,
-			hash:     rendezvous(session, a.id),
+			account:   a,
+			priority:  prio,
+			preferred: prefer[a.id],
+			weight:    weight,
+			hash:      rendezvous(session, a.id),
 		})
+	}
+
+	if len(prefer) > 0 {
+		return pickByPriorityAndPreference(ranked, group, idle)
 	}
 
 	slices.SortFunc(ranked, func(a, b rankedAccount) int {
@@ -408,11 +425,56 @@ func (p *Pool) Pick(session, group string, exclude map[string]bool, idle map[str
 	return nil, fmt.Errorf("%w (%s)", ErrNoAccount, strings.Join(reasons, "; "))
 }
 
+// pickByPriorityAndPreference enforces strict priority > preferred > random
+// ordering, preferring to evict an idle session on a preferred account before
+// occupying a non-preferred account of the same priority.
+func pickByPriorityAndPreference(ranked []rankedAccount, group string, idle map[string]IdleSessions) (*Account, error) {
+	slices.SortFunc(ranked, func(a, b rankedAccount) int {
+		return compareRanked(a, b, nil)
+	})
+	var reasons []string
+	for i := 0; i < len(ranked); {
+		j := i + 1
+		for j < len(ranked) && ranked[j].priority == ranked[i].priority && ranked[j].preferred == ranked[i].preferred {
+			j++
+		}
+		groupSlice := ranked[i:j]
+		for _, r := range groupSlice {
+			if err := r.account.tryAcquire(group, idle[r.account.id].Count); err == nil {
+				return r.account, nil
+			}
+		}
+		byIdle := slices.Clone(groupSlice)
+		slices.SortFunc(byIdle, func(a, b rankedAccount) int {
+			return compareRanked(a, b, idle)
+		})
+		for _, r := range byIdle {
+			if err := r.account.TryAcquire(group); err != nil {
+				reasons = append(reasons, fmt.Sprintf("%s: %v", r.account.Name(), err))
+				continue
+			}
+			return r.account, nil
+		}
+		i = j
+	}
+	if len(reasons) == 0 {
+		return nil, ErrNoAccount
+	}
+	return nil, fmt.Errorf("%w (%s)", ErrNoAccount, strings.Join(reasons, "; "))
+}
+
 func compareRanked(a, b rankedAccount, idle map[string]IdleSessions) int {
 	switch {
 	case a.priority > b.priority:
 		return -1
 	case a.priority < b.priority:
+		return 1
+	}
+
+	if a.preferred != b.preferred {
+		if a.preferred {
+			return -1
+		}
 		return 1
 	}
 

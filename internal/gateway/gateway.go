@@ -92,6 +92,9 @@ type Config struct {
 	RefuseHarnessTools bool
 	ToolWrappers       []toolwrap.Wrapper
 	ToolSignatures     []toolwrap.Signature
+	// ToolAffinity keeps sessions with dissimilar post-wrap tools on separate
+	// accounts and rejects as unavailable when none match.
+	ToolAffinity ToolAffinityConfig
 	// Flags, when set, remembers the system prompts that Google's risk
 	// control refused, and the gateway refuses them (see risk.go).
 	Flags PromptFlags
@@ -136,15 +139,19 @@ type Gateway struct {
 	// toolEngine rewrites known harness tool definitions and refuses
 	// unrecognized/incomplete harness tools; nil when both are off.
 	toolEngine atomic.Pointer[toolwrap.Engine]
+	// toolAffinity holds the post-wrap tool-affinity routing policy.
+	toolAffinity atomic.Pointer[ToolAffinityConfig]
 	// onRiskControl notifies control when an API key's request fails with
 	// ErrRiskControl.
 	onRiskControl atomic.Pointer[func(keyHash, keyName string)]
 
-	// mu guards sessions and every session's and activeTurn's mutable state.
-	mu        sync.Mutex
-	sessions  map[string]*session // sessionRef → session
-	busyTotal int
-	busyByKey map[string]int
+	// mu guards sessions, affinity state, and every session's and activeTurn's mutable state.
+	mu              sync.Mutex
+	sessions        map[string]*session // sessionRef → session
+	pendingAffinity map[string][]*affinityReservation
+	recentAffinity  map[string][]recentToolEntry
+	busyTotal       int
+	busyByKey       map[string]int
 
 	// now and sleep default to time.Now and sleepContext; tests override them.
 	now   func() time.Time
@@ -160,9 +167,11 @@ type session struct {
 	proc    *agy.Proc
 	binding *bridge.Binding
 	// known lists the upstream tool names the session's bridge serves.
-	known    map[string]bool
-	toolPlan *toolwrap.Plan
-	lastUsed time.Time
+	known           map[string]bool
+	toolPlan        *toolwrap.Plan
+	hasToolFeatures bool
+	toolFeatures    toolFeatureSet
+	lastUsed        time.Time
 	// turn is the running or parked turn, or a claim while one starts.
 	turn *activeTurn
 }
@@ -232,23 +241,25 @@ func New(cfg Config) (*Gateway, error) {
 		return nil, err
 	}
 	g := &Gateway{
-		log:           cfg.Log,
-		pool:          cfg.Pool,
-		bridge:        cfg.Bridge,
-		snaps:         snaps,
-		recorder:      cfg.Recorder,
-		budget:        cfg.Budget,
-		flags:         cfg.Flags,
-		refresh:       cfg.Refresh,
-		recheckAuth:   cfg.RecheckAuth,
-		keepForQuota:  cfg.KeepForQuota,
-		refreshes:     map[string]*refreshCall{},
-		stop:          make(chan struct{}),
-		sessions:      map[string]*session{},
-		conversations: newConversations(),
-		busyByKey:     map[string]int{},
-		now:           time.Now,
-		sleep:         sleepContext,
+		log:             cfg.Log,
+		pool:            cfg.Pool,
+		bridge:          cfg.Bridge,
+		snaps:           snaps,
+		recorder:        cfg.Recorder,
+		budget:          cfg.Budget,
+		flags:           cfg.Flags,
+		refresh:         cfg.Refresh,
+		recheckAuth:     cfg.RecheckAuth,
+		keepForQuota:    cfg.KeepForQuota,
+		refreshes:       map[string]*refreshCall{},
+		stop:            make(chan struct{}),
+		sessions:        map[string]*session{},
+		pendingAffinity: map[string][]*affinityReservation{},
+		recentAffinity:  map[string][]recentToolEntry{},
+		conversations:   newConversations(),
+		busyByKey:       map[string]int{},
+		now:             time.Now,
+		sleep:           sleepContext,
 	}
 	parkTTL := cfg.ParkTTL
 	if parkTTL <= 0 {
@@ -260,6 +271,7 @@ func New(cfg Config) (*Gateway, error) {
 	g.SetHarnessPrompts(cfg.HarnessSignatures, cfg.RefuseHarnessPrompts)
 	g.SetMinTools(cfg.MinTools, cfg.RefuseLowToolCount)
 	g.SetToolWrap(cfg.ToolWrappers, cfg.WrapHarnessTools, cfg.ToolSignatures, cfg.RefuseHarnessTools)
+	g.SetToolAffinity(cfg.ToolAffinity)
 	go g.janitor()
 	return g, nil
 }
@@ -530,7 +542,7 @@ func (g *Gateway) serve(ctx context.Context, caller conv.Caller, req conv.Reques
 		return err
 	}
 
-	r := &run{user: caller.KeyHash, keyName: caller.Name, accounts: caller.Accounts, maxWorkers: caller.MaxWorkers, evictWaiting: caller.EvictWaiting, req: req, toolPlan: toolPlan, t: t, model: model, offered: offered, group: rec.QuotaGroup, exclude: map[string]bool{}, reuse: true}
+	r := &run{user: caller.KeyHash, keyName: caller.Name, accounts: caller.Accounts, maxWorkers: caller.MaxWorkers, evictWaiting: caller.EvictWaiting, req: req, toolPlan: toolPlan, toolFeatures: extractToolFeatures(toolPlan.Upstream), t: t, model: model, offered: offered, group: rec.QuotaGroup, exclude: map[string]bool{}, reuse: true}
 	keys := g.conversationKeys(r)
 	g.applyConversation(r, keys)
 
@@ -707,6 +719,8 @@ type run struct {
 	evictWaiting bool
 	req          conv.Request
 	toolPlan     *toolwrap.Plan
+	toolFeatures toolFeatureSet
+	affinityRes  *affinityReservation
 	t            *transcript
 	model        modelChoice
 	// offered is the merged catalog the model was found in.
@@ -1105,6 +1119,9 @@ func (g *Gateway) watch(at *activeTurn) {
 		at.sess.turn = nil
 	}
 	at.sess.lastUsed = time.Now()
+	if at.sess.hasToolFeatures {
+		g.recordToolAffinityLocked(at.account.ID(), at.sess.toolFeatures)
+	}
 	g.releaseTurnLocked(at)
 	g.mu.Unlock()
 
@@ -1257,6 +1274,7 @@ func (g *Gateway) sweep() {
 	var lasts []*session
 	var lastUses []time.Time // lasts' lastUsed
 	g.mu.Lock()
+	g.pruneAllRecentAffinityLocked(g.now())
 	idle = append(idle, g.evictIdleLocked("", nil, nil)...)
 	byAccount := map[*pool.Account][]*session{}
 	for _, sess := range g.sessions {
