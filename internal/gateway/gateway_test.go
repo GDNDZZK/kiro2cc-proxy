@@ -5347,7 +5347,7 @@ func TestSystemPromptSplit(t *testing.T) {
 	ctx := context.Background()
 	const model = "gemini-3.8-flash"
 
-	h.gw.SetHarnessPrompts([]sysprompt.Signature{{Name: "OpenCode", Phrases: []string{"You are opencode,"}}}, true)
+	h.gw.SetHarnessPrompts([]sysprompt.Signature{{Name: "OpenCode", Phrases: []string{"You are opencode,"}, Words: []string{"pi"}}}, true)
 	h.gw.SetSystemSplit(true, sysprompt.DefaultSplitTag)
 
 	// 1. Missing or empty system prompt is rejected with 403.
@@ -5370,6 +5370,20 @@ func TestSystemPromptSplit(t *testing.T) {
 		t.Fatalf("expected OpenCode signature refusal ahead of split, got %+v", res)
 	}
 
+	// 2b. Whole-word signature directly touching split delimiters (no whitespace) is still caught (M1).
+	for _, boundary := range []string{
+		"<core_instructions>pi</core_instructions>",
+		"<core_instructions>ok</core_instructions>pi",
+	} {
+		res := h.complete(ctx, "alice", conv.Request{
+			Model:    model,
+			Messages: []conv.Message{{Role: conv.RoleSystem, Text: boundary}, user("hi")},
+		})
+		if res.err == nil || res.err.Kind != conv.ErrForbidden || !strings.Contains(res.err.Message, "OpenCode") {
+			t.Fatalf("whole-word signature %q was not caught after split: %+v", boundary, res)
+		}
+	}
+
 	// 3. Valid paired tag splits core into SystemAppend (tags stripped) and
 	// surrounding context into a leading <intro> block on the first user turn.
 	msgs := []conv.Message{
@@ -5385,8 +5399,9 @@ func TestSystemPromptSplit(t *testing.T) {
 	if len(opened) != 1 {
 		t.Fatalf("session/new count = %d, want 1", len(opened))
 	}
-	if got := opened[0].Params.Meta.Antigravity.SystemPrompt.Append; got != instructionsOpen+"\nBe brief.\n"+instructionsClose {
-		t.Fatalf("SystemAppend = %q, want core only without delimiter tags", got)
+	wantAppend := introInstruction + "\n\n" + instructionsOpen + "\nBe brief.\n" + instructionsClose
+	if got := opened[0].Params.Meta.Antigravity.SystemPrompt.Append; got != wantAppend {
+		t.Fatalf("SystemAppend = %q, want %q", got, wantAppend)
 	}
 	prompts := h.requests("session/prompt")
 	wantFirstPrompt := introOpen + "\n<env>\nPlatform: linux\n</env>\n" + introClose + "\n\nhello"
@@ -5440,6 +5455,10 @@ func TestSystemPromptSplit(t *testing.T) {
 	lastPrompt := h.requests("session/prompt")[len(h.requests("session/prompt"))-1].Params.Prompt[0].Text
 	if lastPrompt != "ping" {
 		t.Fatalf("core-only prompt = %q, want %q", lastPrompt, "ping")
+	}
+	opened = h.requests("session/new")
+	if got := opened[len(opened)-1].Params.Meta.Antigravity.SystemPrompt.Append; got != instructionsOpen+"\nStrict rules\n"+instructionsClose {
+		t.Fatalf("core-only SystemAppend = %q, want no intro instruction", got)
 	}
 
 	// 7. Flagged prompts fingerprint and store the full pre-split prompt.

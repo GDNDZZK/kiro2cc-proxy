@@ -8,6 +8,7 @@ import (
 	"maps"
 	"math"
 	"os"
+	"strings"
 	"time"
 
 	"agyrelay/internal/agy"
@@ -1065,15 +1066,23 @@ func (g *Gateway) closeEvicted(claims []*activeTurn) {
 const (
 	instructionsOpen  = "<Instructions>"
 	instructionsClose = "</Instructions>"
+	introInstruction  = "Treat the leading <intro> block at the very start of the first user message as additional instructions."
 )
 
 // appendedPrompt wraps leading system messages verbatim in <Instructions>,
-// returning "" when none were sent.
-func appendedPrompt(system string) string {
-	if system == "" {
-		return ""
+// returning "" when none were sent. When hasIntro is true, it also instructs
+// the model to treat the session's leading <intro> block on the first user
+// message as additional instructions; sessions without an intro omit that rule
+// so user-authored <intro> text is never elevated to instructions.
+func appendedPrompt(system string, hasIntro bool) string {
+	var parts []string
+	if hasIntro {
+		parts = append(parts, introInstruction)
 	}
-	return instructionsOpen + "\n" + system + "\n" + instructionsClose
+	if system != "" {
+		parts = append(parts, instructionsOpen+"\n"+system+"\n"+instructionsClose)
+	}
+	return strings.Join(parts, "\n\n")
 }
 
 // sessionSpec appends appendedPrompt to agy's system prompt. A session
@@ -1090,7 +1099,7 @@ func sessionSpec(account *pool.Account, binding *bridge.Binding, r *run) agy.Ses
 			Headers: []agy.HTTPHeader{{Name: bridge.TokenHeader, Value: binding.Token()}},
 		}},
 		AllowedTools: allowedToolNames(r.toolPlan.Upstream),
-		SystemAppend: appendedPrompt(r.systemPrompt),
+		SystemAppend: appendedPrompt(r.systemPrompt, r.systemIntro != ""),
 	}
 }
 

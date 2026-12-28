@@ -119,5 +119,9 @@ func Split(system, tag string) (SplitResult, error) {
 	default:
 		intro = after
 	}
+	lowerIntro := strings.ToLower(intro)
+	if strings.Contains(lowerIntro, "<intro>") || strings.Contains(lowerIntro, "</intro>") {
+		return SplitResult{}, errors.New("surrounding system sections outside the split tag must not contain <intro> or </intro>")
+	}
 	return SplitResult{System: inner, Intro: intro}, nil
 }

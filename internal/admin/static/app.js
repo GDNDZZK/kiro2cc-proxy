@@ -1056,7 +1056,7 @@ views.settings = (container, openTopic) => {
     const riskBanDuration = h("input", { value: s.risk_ban_duration, pattern: "[0-9hms.]+", placeholder: t("settings.risk.ban_duration.placeholder") });
     const refuseHarness = h("input", { type: "checkbox", checked: s.refuse_harness_prompts });
     const splitSystem = h("input", { type: "checkbox", checked: s.split_system_prompt });
-    const systemPromptTag = h("input", { required: true, pattern: "[A-Za-z][A-Za-z0-9_-]{0,63}", value: s.system_prompt_tag });
+    const systemPromptTag = h("input", { required: true, pattern: "[A-Za-z][A-Za-z0-9_\\-]{0,63}", value: s.system_prompt_tag });
     const refuseLowToolCount = h("input", { type: "checkbox", checked: s.refuse_low_tool_count });
     const minTools = h("input", { type: "number", min: 1, max: 64, value: s.min_tools });
     // The harness signatures are edited as JSON; ↺ puts back the built-in list.

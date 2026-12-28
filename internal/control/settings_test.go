@@ -80,6 +80,16 @@ func TestLoadSettingsHarnessSignatures(t *testing.T) {
 	if err := bad.validate(); err == nil {
 		t.Fatal("reserved system_prompt_tag 'intro' passed validation")
 	}
+	// Tag conflicting with active harness signature is rejected while both are enabled (H1).
+	conflict := DefaultSettings()
+	conflict.SystemPromptTag = "codex"
+	if err := conflict.validate(); err == nil {
+		t.Fatal("system_prompt_tag 'codex' conflicting with default signatures passed validation")
+	}
+	conflict.RefuseHarnessPrompts = false
+	if err := conflict.validate(); err != nil {
+		t.Fatalf("system_prompt_tag 'codex' should be valid when harness refusal is off: %v", err)
+	}
 
 	// Stored false overrides the default.
 	if err := st.SetSetting(context.Background(), settingsKey, map[string]any{"refuse_harness_prompts": false}); err != nil {

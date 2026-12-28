@@ -540,12 +540,22 @@ func (g *Gateway) serve(ctx context.Context, caller conv.Caller, req conv.Reques
 	if err := g.checkToolCount(req); err != nil {
 		return err
 	}
-	if err := g.checkSystemPrompt(t); err != nil {
+	if err := g.checkSystemPrompt(t.system); err != nil {
 		return err
 	}
 	sysPrompt, sysIntro, splitTag, err := g.splitSystemPrompt(t)
 	if err != nil {
 		return err
+	}
+	if splitTag != "" {
+		if err := g.checkSystemPrompt(sysPrompt); err != nil {
+			return err
+		}
+		if sysIntro != "" {
+			if err := g.checkSystemPrompt(sysIntro); err != nil {
+				return err
+			}
+		}
 	}
 	toolPlan, err := g.prepareTools(req)
 	if err != nil {
@@ -624,18 +634,18 @@ func (g *Gateway) finalizeFailure(r *run, failure *attemptFailure) *conv.Error {
 
 // checkSystemPrompt refuses, while that is on, a system prompt that is
 // still a harness's default: clients must send their own.
-func (g *Gateway) checkSystemPrompt(t *transcript) *conv.Error {
+func (g *Gateway) checkSystemPrompt(system string) *conv.Error {
 	detector := g.harnessPrompts.Load()
-	if detector == nil {
+	if detector == nil || system == "" {
 		return nil
 	}
-	matches := detector.Detect(t.system)
+	matches := detector.Detect(system)
 	if len(matches) == 0 {
 		return nil
 	}
 	return &conv.Error{Kind: conv.ErrForbidden, Message: fmt.Sprintf(
 		"request rejected: your system prompt matched '%s'. replace it with your own\n\n%s",
-		strings.Join(sysprompt.Harnesses(matches), "', '"), sysprompt.Excerpts(t.system, matches))}
+		strings.Join(sysprompt.Harnesses(matches), "', '"), sysprompt.Excerpts(system, matches))}
 }
 
 // splitSystemPrompt enforces and extracts the configured <tag>...</tag> block

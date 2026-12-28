@@ -247,6 +247,19 @@ func TestKeyRiskControlAutoBanAndEnable(t *testing.T) {
 	if r := c.do("PUT", "/admin/api/settings", badSettings, nil); r.status != http.StatusBadRequest {
 		t.Fatalf("short risk_ban_duration = %d %s, want 400", r.status, r.raw)
 	}
+	// Explicit null on split_system_prompt / system_prompt_tag rejected with 400 (L2).
+	for _, field := range []string{"split_system_prompt", "system_prompt_tag"} {
+		nullSettings := map[string]any{}
+		for k, v := range settings.body {
+			if k != "defaults" {
+				nullSettings[k] = v
+			}
+		}
+		nullSettings[field] = nil
+		if r := c.do("PUT", "/admin/api/settings", nullSettings, nil); r.status != http.StatusBadRequest {
+			t.Fatalf("null %s = %d %s, want 400", field, r.status, r.raw)
+		}
+	}
 
 	// Enable on an unbanned key returns 404.
 	if r := c.do("POST", "/admin/api/keys/"+hash+"/enable", nil, nil); r.status != http.StatusNotFound {

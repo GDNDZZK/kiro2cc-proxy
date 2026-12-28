@@ -10,19 +10,27 @@ import (
 )
 
 func TestAppendedPromptWrapsSystemInNeutralTag(t *testing.T) {
-	got := appendedPrompt("Be brief.")
+	got := appendedPrompt("Be brief.", false)
 	want := instructionsOpen + "\nBe brief.\n" + instructionsClose
 	if got != want {
-		t.Fatalf("appendedPrompt(%q) = %q; want %q", "Be brief.", got, want)
+		t.Fatalf("appendedPrompt(%q, false) = %q; want %q", "Be brief.", got, want)
+	}
+	if strings.Contains(got, "<intro>") {
+		t.Errorf("appended prompt without intro should not mention <intro>: %q", got)
 	}
 	if strings.Contains(strings.ToLower(got), "client") || strings.Contains(got, "Additional System Prompt") {
 		t.Errorf("appended prompt exposes relay/client wording: %q", got)
 	}
+
+	withIntro := appendedPrompt("Be brief.", true)
+	if !strings.Contains(withIntro, introInstruction) || !strings.Contains(withIntro, want) {
+		t.Fatalf("appendedPrompt(%q, true) = %q; want intro instruction + wrapped core", "Be brief.", withIntro)
+	}
 }
 
 func TestAppendedPromptEmptyWhenNoSystem(t *testing.T) {
-	if got := appendedPrompt(""); got != "" {
-		t.Errorf("appendedPrompt(%q) = %q; want empty string", "", got)
+	if got := appendedPrompt("", false); got != "" {
+		t.Errorf("appendedPrompt(%q, false) = %q; want empty string", "", got)
 	}
 }
 
@@ -58,10 +66,13 @@ func TestUpstreamPromptsAreDesensitized(t *testing.T) {
 	if strings.Contains(fm, "mcpServers:") {
 		t.Errorf("profile frontmatter must omit mcpServers so _meta.antigravity.eagerMcpServers applies:\n%s", fm)
 	}
-	for _, want := range []string{"<intro>", "<history>", "manage_task", "list_resources", "read_resource", "<ADDITIONAL_METADATA>", "parallel"} {
+	for _, want := range []string{"<history>", "manage_task", "list_resources", "read_resource", "<ADDITIONAL_METADATA>", "parallel"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("tool profile body missing %q:\n%s", want, body)
 		}
+	}
+	if strings.Contains(body, "<intro>") {
+		t.Errorf("static profile should not unconditionally interpret <intro>:\n%s", body)
 	}
 	for _, forbidden := range []string{"client", "mcp", "alpha_tool", "beta_tool", "agy", "antigravity", "relay"} {
 		if strings.Contains(strings.ToLower(body), forbidden) {

@@ -85,6 +85,9 @@ func TestSplit(t *testing.T) {
 			"<core_instructions>first</core_instructions>\n<core_instructions>second</core_instructions>",
 			"<core_instructions>outer <core_instructions>nested</core_instructions></core_instructions>",
 			"<core_instructions>ok</core_instructions> extra </core_instructions>",
+			"<core_instructions>ok</core_instructions>\nA </intro> B",
+			"<intro>pre</intro>\n<core_instructions>ok</core_instructions>",
+			"<core_instructions>ok</core_instructions>\n<INTRO>upper</INTRO>",
 		}
 		for _, tc := range cases {
 			if got, err := Split(tc, DefaultSplitTag); err == nil {

@@ -250,6 +250,12 @@ func (s Settings) validate() error {
 	if err := sysprompt.ValidateSplitTag(s.SystemPromptTag); err != nil {
 		return err
 	}
+	if s.SplitSystemPrompt && s.RefuseHarnessPrompts {
+		delims := "<" + s.SystemPromptTag + ">\n</" + s.SystemPromptTag + ">"
+		if matches := sysprompt.NewDetector(s.HarnessSignatures).Detect(delims); len(matches) > 0 {
+			return fmt.Errorf("system_prompt_tag %q conflicts with active harness signature %q", s.SystemPromptTag, matches[0].Harness)
+		}
+	}
 	if err := toolwrap.ValidateWrappers(s.ToolWrappers); err != nil {
 		return err
 	}

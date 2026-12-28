@@ -35,11 +35,21 @@ func (h *Handler) putSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var nullCheck struct {
-		ToolWrappers   json.RawMessage `json:"tool_wrappers"`
-		ToolSignatures json.RawMessage `json:"tool_signatures"`
+		SplitSystemPrompt json.RawMessage `json:"split_system_prompt"`
+		SystemPromptTag   json.RawMessage `json:"system_prompt_tag"`
+		ToolWrappers      json.RawMessage `json:"tool_wrappers"`
+		ToolSignatures    json.RawMessage `json:"tool_signatures"`
 	}
 	if err := json.Unmarshal(raw, &nullCheck); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return
+	}
+	if isExplicitNull(nullCheck.SplitSystemPrompt) {
+		writeError(w, http.StatusBadRequest, "split_system_prompt cannot be null")
+		return
+	}
+	if isExplicitNull(nullCheck.SystemPromptTag) {
+		writeError(w, http.StatusBadRequest, "system_prompt_tag cannot be null")
 		return
 	}
 	if isExplicitNull(nullCheck.ToolWrappers) {
