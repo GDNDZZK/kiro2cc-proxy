@@ -222,6 +222,75 @@ export async function setThinkingAsText(enabled: boolean): Promise<{ success: bo
   return data
 }
 
+// 拒答会话拦截模式
+export type RefusalGuardMode = 'off' | 'block' | 'reply'
+
+export async function getRefusalGuard(): Promise<{ mode: RefusalGuardMode }> {
+  const { data } = await api.get<{ mode: RefusalGuardMode }>('/config/refusal-guard')
+  return data
+}
+
+export async function setRefusalGuard(mode: RefusalGuardMode): Promise<{ success: boolean; message: string }> {
+  const { data } = await api.put<{ success: boolean; message: string }>('/config/refusal-guard', { mode })
+  return data
+}
+
+// 换号时包裹历史与上次完成账号记录上限
+export interface WrapHistoryState {
+  enabled: boolean
+  capacity: number
+  entryCount: number
+}
+
+export type WrapHistoryUpdate = {
+  enabled?: boolean
+  capacity?: number
+}
+
+export async function getWrapHistoryOnAccountSwitch(): Promise<WrapHistoryState> {
+  const { data } = await api.get<WrapHistoryState>('/config/wrap-history-on-account-switch')
+  return data
+}
+
+export async function setWrapHistoryOnAccountSwitch(
+  payload: WrapHistoryUpdate
+): Promise<{ success: boolean; message: string }> {
+  const { data } = await api.put<{ success: boolean; message: string }>(
+    '/config/wrap-history-on-account-switch',
+    payload
+  )
+  return data
+}
+
+// 拒答审计日志
+export interface RefusalEntry {
+  id: string
+  time: string
+  model: string
+  session: string
+  apiKeyId: number | null
+  credentialId: number
+  messageCount: number
+  reason: string
+  intercepted: number
+  lastIntercepted: string | null
+}
+
+export async function getRefusals(): Promise<{ limit: number; entries: RefusalEntry[] }> {
+  const { data } = await api.get<{ limit: number; entries: RefusalEntry[] }>('/refusals')
+  return data
+}
+
+export async function getRefusal(id: string): Promise<{ entry: RefusalEntry; request: string }> {
+  const { data } = await api.get<{ entry: RefusalEntry; request: string }>(`/refusals/${id}`)
+  return data
+}
+
+export async function setRefusalAuditLimit(limit: number): Promise<{ success: boolean; message: string }> {
+  const { data } = await api.put<{ success: boolean; message: string }>('/config/refusal-audit', { limit })
+  return data
+}
+
 // 获取 Kiro 请求体落盘取证开关
 export async function getDumpKiroBody(): Promise<{ enabled: boolean }> {
   const { data } = await api.get<{ enabled: boolean }>('/config/dump-kiro-body')

@@ -97,6 +97,11 @@ impl KiroProvider {
         let mut cache = HashMap::new();
         cache.insert((proxy.clone(), false), initial_client);
 
+        let affinity = Arc::new(Affinity::new());
+        affinity.set_wrap_history_on_account_switch(
+            token_manager.config().wrap_history_on_account_switch,
+        );
+
         Self {
             token_manager,
             global_proxy: proxy,
@@ -108,7 +113,7 @@ impl KiroProvider {
             throttle_log_store: None,
             failure_log_store: None,
             endpoint_registry: Arc::new(EndpointBucketRegistry::new()),
-            affinity: Arc::new(Affinity::new()),
+            affinity,
             #[cfg(test)]
             base_url_override: None,
         }
@@ -276,15 +281,28 @@ impl KiroProvider {
         }
     }
 
+    /// 提取会话亲和的键，区分 JSON 解析失败（`Err(())`）与合法 JSON 但缺少 `conversationId`（`Ok(None)`）
+    pub(crate) fn try_extract_route_keys_from_request(
+        request_body: &str,
+    ) -> Result<Option<RouteKeys>, ()> {
+        let json: serde_json::Value = serde_json::from_str(request_body).map_err(|_| ())?;
+        let Some(state) = json.get("conversationState") else {
+            return Ok(None);
+        };
+        let Some(conversation) = state.get("conversationId").and_then(|v| v.as_str()) else {
+            return Ok(None);
+        };
+        Ok(Some(RouteKeys {
+            conversation: conversation.to_string(),
+            prefix_family: prefix_family(state),
+        }))
+    }
+
     /// 提取会话亲和的键：conversationState.conversationId 与前缀族
     pub(crate) fn extract_route_keys_from_request(request_body: &str) -> Option<RouteKeys> {
-        let json: serde_json::Value = serde_json::from_str(request_body).ok()?;
-        let state = json.get("conversationState")?;
-        let conversation = state.get("conversationId")?.as_str()?.to_string();
-        Some(RouteKeys {
-            conversation,
-            prefix_family: prefix_family(state),
-        })
+        Self::try_extract_route_keys_from_request(request_body)
+            .ok()
+            .flatten()
     }
 }
 

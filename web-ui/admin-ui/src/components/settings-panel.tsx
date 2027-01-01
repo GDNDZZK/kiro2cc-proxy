@@ -12,6 +12,8 @@ import {
   useClientTokenPassthrough, useSetClientTokenPassthrough,
   useThinkingAsText, useSetThinkingAsText,
   useDumpKiroBody, useSetDumpKiroBody,
+  useRefusalGuard, useSetRefusalGuard,
+  useWrapHistoryOnAccountSwitch, useSetWrapHistoryOnAccountSwitch,
   useDebugLogs, useSetDebugLogs,
   useRuntimeConfig, useSetRuntimeConfig,
   useAuthKeys, useSetAuthKeys,
@@ -98,10 +100,9 @@ interface SegOption<T extends string> {
 }
 
 /**
- * 两档互斥选择（设计稿 .seg）。点击已激活档不回调，
- * 使 onSelect 可安全绑定 toggle 式（无参）的状态切换函数 —— 该等价性仅在两档下成立，
- * 故 options 类型收紧为二元组：新增第三档会在此处直接编译报错，
- * 迫使调用方改用显式设值而非 toggle。
+ * 分段互斥选择（设计稿 .seg）。点击已激活档不回调，
+ * 使两档场景的 onSelect 可安全绑定 toggle 式（无参）的状态切换函数 —— 该等价性仅在两档下成立，
+ * 超过两档的调用方必须按传入值显式设值。
  */
 function Seg<T extends string>({
   groupLabel,
@@ -112,7 +113,7 @@ function Seg<T extends string>({
 }: {
   groupLabel: string
   value: T | undefined
-  options: readonly [SegOption<T>, SegOption<T>]
+  options: readonly [SegOption<T>, SegOption<T>, ...SegOption<T>[]]
   onSelect: (next: T, x?: number, y?: number) => void
   disabled?: boolean
 }) {
@@ -201,6 +202,11 @@ export function SettingsPanel({
   const { mutate: setThinkingAsText, isPending: isSettingThinkingAsText } = useSetThinkingAsText()
   const { data: dumpKiroBodyData, isError: dumpKiroBodyError, isLoading: isLoadingDumpKiroBody } = useDumpKiroBody()
   const { mutate: setDumpKiroBody, isPending: isSettingDumpKiroBody } = useSetDumpKiroBody()
+  const { data: refusalGuardData, isError: refusalGuardError, isLoading: isLoadingRefusalGuard } = useRefusalGuard()
+  const { mutate: setRefusalGuardMut, isPending: isSettingRefusalGuard } = useSetRefusalGuard()
+  const { data: wrapHistoryData, isError: wrapHistoryError, isLoading: isLoadingWrapHistory } = useWrapHistoryOnAccountSwitch()
+  const { mutate: setWrapHistoryMut, isPending: isSettingWrapHistory } = useSetWrapHistoryOnAccountSwitch()
+  const [capacityDraft, setCapacityDraft] = useState<string | null>(null)
   const { data: debugLogsData, isError: debugLogsError, isLoading: isLoadingDebugLogs } = useDebugLogs()
   const { mutate: setDebugLogsMut, isPending: isSettingDebugLogs } = useSetDebugLogs()
   const { data: authKeysData, isLoading: isLoadingAuthKeys } = useAuthKeys()
@@ -218,6 +224,40 @@ export function SettingsPanel({
     proxyUrl: '',
   })
   const [editingRuntime, setEditingRuntime] = useState<RuntimeField | null>(null)
+
+  const wrapHistoryDisabled = wrapHistoryError || isLoadingWrapHistory || isSettingWrapHistory
+  const capacityValue = capacityDraft ?? String(wrapHistoryData?.capacity ?? '')
+  const trimmedCapacity = capacityValue.trim()
+  const parsedCapacity = /^\d+$/.test(trimmedCapacity) ? Number(trimmedCapacity) : Number.NaN
+  const canSaveCapacity =
+    !wrapHistoryDisabled &&
+    wrapHistoryData !== undefined &&
+    Number.isSafeInteger(parsedCapacity) &&
+    parsedCapacity >= 1 &&
+    parsedCapacity !== wrapHistoryData.capacity
+
+  const saveLastAccountCapacity = () => {
+    if (!canSaveCapacity) return
+    setWrapHistoryMut(
+      { capacity: parsedCapacity },
+      {
+        onSuccess: (d) => toast.success(d.message),
+        onError: (e) => toast.error(extractErrorMessage(e)),
+        onSettled: () => setCapacityDraft(null),
+      }
+    )
+  }
+
+  const toggleWrapHistory = () => {
+    if (!wrapHistoryData) return
+    setWrapHistoryMut(
+      { enabled: !wrapHistoryData.enabled },
+      {
+        onSuccess: (d) => toast.success(d.message),
+        onError: (e) => toast.error(extractErrorMessage(e)),
+      }
+    )
+  }
 
   const lang = i18n.language === 'en' ? 'en' : 'zh'
 
@@ -353,6 +393,53 @@ export function SettingsPanel({
               onSelect={changeMode}
               disabled={isLoadingMode || isSettingMode}
             />
+          </Row>
+          <Row label={t('settings.refusalGuard')} desc={refusalGuardError ? t('common.loadFailed') : t('settings.refusalGuardDesc')}>
+            <Seg
+              groupLabel={t('settings.refusalGuard')}
+              value={refusalGuardData?.mode}
+              options={[
+                { value: 'off' as const, label: t('settings.refusalGuardOff') },
+                { value: 'block' as const, label: t('settings.refusalGuardBlock') },
+                { value: 'reply' as const, label: t('settings.refusalGuardReply') },
+              ]}
+              onSelect={(mode) =>
+                setRefusalGuardMut(mode, {
+                  onSuccess: (d) => toast.success(d.message),
+                  onError: (e) => toast.error(extractErrorMessage(e)),
+                })
+              }
+              disabled={refusalGuardError || isLoadingRefusalGuard || isSettingRefusalGuard}
+            />
+          </Row>
+          <Row
+            label={t('settings.wrapHistoryOnAccountSwitch')}
+            desc={wrapHistoryError ? t('common.loadFailed') : t('settings.wrapHistoryOnAccountSwitchDesc')}
+          >
+            <Sw
+              label={t('settings.wrapHistoryOnAccountSwitch')}
+              on={!!wrapHistoryData?.enabled}
+              disabled={wrapHistoryDisabled}
+              onToggle={toggleWrapHistory}
+            />
+          </Row>
+          <Row
+            label={t('settings.lastAccountCapacity')}
+            desc={wrapHistoryError ? t('common.loadFailed') : t('settings.lastAccountCapacityDesc')}
+          >
+            <Input
+              type="number"
+              min={1}
+              step={1}
+              aria-label={t('settings.lastAccountCapacity')}
+              disabled={wrapHistoryDisabled}
+              value={capacityValue}
+              onChange={(e) => setCapacityDraft(e.target.value)}
+              className="w-[110px] font-mono"
+            />
+            <Button size="sm" disabled={!canSaveCapacity} onClick={saveLastAccountCapacity}>
+              {t('common.save')}
+            </Button>
           </Row>
           <Row label={t('settings.suggestionMode')} desc={suggestionModeError ? t('common.loadFailed') : t('settings.suggestionModeDesc')}>
             <Sw

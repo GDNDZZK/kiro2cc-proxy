@@ -25,9 +25,13 @@
 //!
 //! [`MultiTokenManager::acquire_for_request`]: crate::kiro::token_manager::MultiTokenManager::acquire_for_request
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 
@@ -64,6 +68,625 @@ struct FamilyHint {
     last_used: Instant,
 }
 
+/// 完成记录在 `last-account.bin` 中的定长字节数（u128 key + u64 account + u64 ts_ms）
+pub(crate) const SLOT_BYTES: usize = 32;
+/// 合法 Unix 毫秒时间戳上限（9999-12-31T23:59:59.999Z），用于拦截极端损坏值
+const MAX_VALID_TS_MS: u64 = 253_402_300_799_999;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Completion {
+    key: u128,
+    account: u64,
+    ts_ms: u64,
+}
+
+struct CompletionRing {
+    capacity: usize,
+    epoch: u64,
+    revision: u64,
+    slots: Vec<Option<Completion>>,
+    latest: HashMap<u128, usize>,
+    oldest: BinaryHeap<Reverse<(u64, usize)>>,
+    tail: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+#[derive(Clone, Copy)]
+enum SlotWrite {
+    Append(usize),
+    Overwrite(usize),
+}
+
+#[derive(Default)]
+struct CompletionStore {
+    ring: Mutex<CompletionRing>,
+    last_ts: AtomicU64,
+    disk: Arc<tokio::sync::Mutex<Option<std::fs::File>>>,
+}
+
+fn is_valid_uuid_v4(key: u128) -> bool {
+    let uuid = uuid::Uuid::from_u128(key);
+    uuid.get_version() == Some(uuid::Version::Random)
+        && uuid.get_variant() == uuid::Variant::RFC4122
+}
+
+fn conversation_key(conversation: &str) -> Option<u128> {
+    let uuid = uuid::Uuid::parse_str(conversation).ok()?;
+    let key = uuid.as_u128();
+    is_valid_uuid_v4(key).then_some(key)
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn checked_slot_offset(slot: usize) -> std::io::Result<u64> {
+    let bytes = slot.checked_mul(SLOT_BYTES).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "slot byte offset overflow",
+        )
+    })?;
+    u64::try_from(bytes).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "slot u64 offset overflow")
+    })
+}
+
+impl Completion {
+    fn encode(self) -> [u8; SLOT_BYTES] {
+        let mut buf = [0u8; SLOT_BYTES];
+        buf[0..16].copy_from_slice(&self.key.to_le_bytes());
+        buf[16..24].copy_from_slice(&self.account.to_le_bytes());
+        buf[24..32].copy_from_slice(&self.ts_ms.to_le_bytes());
+        buf
+    }
+
+    fn decode(bytes: &[u8; SLOT_BYTES]) -> Option<Self> {
+        if *bytes == [0u8; SLOT_BYTES] {
+            return None;
+        }
+        let key = u128::from_le_bytes(bytes[0..16].try_into().ok()?);
+        let account = u64::from_le_bytes(bytes[16..24].try_into().ok()?);
+        let ts_ms = u64::from_le_bytes(bytes[24..32].try_into().ok()?);
+        if !is_valid_uuid_v4(key) || ts_ms == 0 || ts_ms > MAX_VALID_TS_MS {
+            return None;
+        }
+        Some(Self {
+            key,
+            account,
+            ts_ms,
+        })
+    }
+}
+
+impl CompletionRing {
+    fn new(capacity: usize) -> Self {
+        assert!(capacity > 0, "completion ring capacity must be non-zero");
+        Self {
+            capacity,
+            epoch: 0,
+            revision: 0,
+            slots: Vec::new(),
+            latest: HashMap::new(),
+            oldest: BinaryHeap::new(),
+            tail: None,
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn get(&self, key: u128) -> Option<u64> {
+        let &slot = self.latest.get(&key)?;
+        self.slots.get(slot)?.as_ref().map(|entry| entry.account)
+    }
+
+    fn place(&mut self, entry: Completion) -> SlotWrite {
+        let (slot, op) = if self.count() < self.capacity {
+            let i = self.count();
+            self.slots.push(Some(entry));
+            (i, SlotWrite::Append(i))
+        } else {
+            let Reverse((_, i)) = self
+                .oldest
+                .pop()
+                .expect("non-empty completion ring must have oldest slot");
+            if let Some(old) = self.slots[i].replace(entry)
+                && self.latest.get(&old.key) == Some(&i)
+            {
+                self.latest.remove(&old.key);
+            }
+            (i, SlotWrite::Overwrite(i))
+        };
+        self.latest.insert(entry.key, slot);
+        self.oldest.push(Reverse((entry.ts_ms, slot)));
+        self.revision = self.revision.wrapping_add(1);
+        op
+    }
+
+    fn load(file: &mut std::fs::File, capacity: usize) -> std::io::Result<Self> {
+        let capacity = capacity.max(1);
+        let len = file.metadata()?.len();
+        let slot_bytes_u64 = SLOT_BYTES as u64;
+        let count_u64 = len / slot_bytes_u64;
+        let keep = count_u64.checked_mul(slot_bytes_u64).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "file length overflow")
+        })?;
+        let count = usize::try_from(count_u64).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "slot count overflow")
+        })?;
+        let _ = checked_slot_offset(count)?;
+
+        if len != keep {
+            tracing::warn!(
+                actual_bytes = len,
+                truncated_bytes = keep,
+                "last-account.bin 尾部存在残缺记录，已截断至完整槽边界"
+            );
+            file.set_len(keep)?;
+        }
+
+        file.seek(SeekFrom::Start(0))?;
+        let mut slots = Vec::with_capacity(count);
+        let mut invalid_slots = 0usize;
+        {
+            let mut reader = BufReader::new(&mut *file);
+            let mut buf = [0u8; SLOT_BYTES];
+            for _ in 0..count {
+                reader.read_exact(&mut buf)?;
+                match Completion::decode(&buf) {
+                    Some(entry) => slots.push(Some(entry)),
+                    None => {
+                        invalid_slots += 1;
+                        slots.push(None);
+                    }
+                }
+            }
+        }
+        if invalid_slots > 0 {
+            tracing::warn!(
+                invalid_slots,
+                total_slots = count,
+                "last-account.bin 存在无效或损坏的记录槽，已跳过并等待后续复用"
+            );
+        }
+
+        let effective_capacity = capacity.max(count);
+        let mut ring = Self {
+            capacity: effective_capacity,
+            epoch: 0,
+            revision: 0,
+            slots,
+            latest: HashMap::new(),
+            oldest: BinaryHeap::new(),
+            tail: None,
+        };
+        ring.rebuild();
+        Ok(ring)
+    }
+
+    fn rebuild(&mut self) {
+        self.latest.clear();
+        let mut valid: Vec<(u64, usize, u128)> = Vec::new();
+        let mut heap_items: Vec<Reverse<(u64, usize)>> = Vec::with_capacity(self.slots.len());
+
+        for (i, slot) in self.slots.iter().enumerate() {
+            match slot {
+                Some(entry) => {
+                    valid.push((entry.ts_ms, i, entry.key));
+                    heap_items.push(Reverse((entry.ts_ms, i)));
+                }
+                None => {
+                    heap_items.push(Reverse((0, i)));
+                }
+            }
+        }
+
+        valid.sort_unstable_by_key(|&(ts_ms, i, _)| (ts_ms, i));
+        for (_, i, key) in valid {
+            self.latest.insert(key, i);
+        }
+        self.oldest = BinaryHeap::from(heap_items);
+    }
+
+    /// 从物理槽快照在锁外生成缩容/整理后的候选环形表：按 `(ts_ms, 原槽号)` 升序保留最新 `min(N, valid)` 条有效记录
+    fn retained_from_slots(
+        slots: &[Option<Completion>],
+        capacity: usize,
+        epoch: u64,
+        revision: u64,
+    ) -> Self {
+        assert!(capacity > 0, "completion ring capacity must be non-zero");
+        let mut valid: Vec<(u64, usize, Completion)> = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| slot.map(|entry| (entry.ts_ms, i, entry)))
+            .collect();
+        valid.sort_unstable_by_key(|&(ts_ms, i, _)| (ts_ms, i));
+        let keep = valid.len().min(capacity);
+        let start = valid.len() - keep;
+        let slots: Vec<Option<Completion>> = valid[start..]
+            .iter()
+            .map(|&(_, _, entry)| Some(entry))
+            .collect();
+        let mut ring = Self {
+            capacity,
+            epoch,
+            revision,
+            slots,
+            latest: HashMap::new(),
+            oldest: BinaryHeap::new(),
+            tail: None,
+        };
+        ring.rebuild();
+        ring
+    }
+}
+
+impl Default for CompletionRing {
+    fn default() -> Self {
+        Self::new(crate::model::config::default_last_account_capacity())
+    }
+}
+
+fn open_ring(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    // 打开前先检查 symlink_metadata，绝不跟随符号链接或打开非普通文件
+    let file = match std::fs::symlink_metadata(path) {
+        Ok(lmeta) => {
+            if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "last-account.bin must be a regular file",
+                ));
+            }
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)?;
+            let fmeta = file.metadata()?;
+            if !fmeta.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "last-account.bin must be a regular file",
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "last-account.bin changed while opening",
+                    ));
+                }
+            }
+            file
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options.open(path)?
+        }
+        Err(err) => return Err(err),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = file.metadata()?.permissions().mode() & 0o777;
+        if mode != 0o600 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(file)
+}
+
+fn temp_ring_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".tmp");
+    PathBuf::from(os)
+}
+
+/// 在同目录创建 0600 临时文件并写入全部候选有效槽，返回可读写句柄
+fn stage_ring(tmp: &Path, candidate: &CompletionRing) -> std::io::Result<std::fs::File> {
+    // 清理本实例遗留的普通临时文件；若存在同名目录或符号链接则拒绝覆盖
+    match std::fs::symlink_metadata(tmp) {
+        Ok(meta) if meta.file_type().is_file() => {
+            let _ = std::fs::remove_file(tmp);
+        }
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "temp ring path is not a regular file",
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(tmp)?;
+    let write_res = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = file.metadata()?.permissions().mode() & 0o777;
+            if mode != 0o600 {
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+        }
+        let byte_len = candidate
+            .slots
+            .len()
+            .checked_mul(SLOT_BYTES)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "staged ring size overflow",
+                )
+            })?;
+        let mut buf = Vec::with_capacity(byte_len);
+        for entry in candidate.slots.iter().flatten() {
+            buf.extend_from_slice(&entry.encode());
+        }
+        file.write_all(&buf)?;
+        file.flush()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        drop(file);
+        let _ = std::fs::remove_file(tmp);
+        return Err(err);
+    }
+    Ok(file)
+}
+
+fn write_slot(
+    file: &mut std::fs::File,
+    op: SlotWrite,
+    entry: Completion,
+    capacity: usize,
+) -> std::io::Result<()> {
+    let max_bytes = checked_slot_offset(capacity)?;
+    match op {
+        SlotWrite::Append(i) => {
+            if i >= capacity {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "append slot index exceeds capacity",
+                ));
+            }
+            let expected_offset = checked_slot_offset(i)?;
+            let end = file.seek(SeekFrom::End(0))?;
+            if end != expected_offset || end >= max_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "file length does not match append slot offset",
+                ));
+            }
+            file.write_all(&entry.encode())
+        }
+        SlotWrite::Overwrite(i) => {
+            if i >= capacity {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "overwrite slot index exceeds capacity",
+                ));
+            }
+            let offset = checked_slot_offset(i)?;
+            let len = file.metadata()?.len();
+            if len < max_bytes || len % (SLOT_BYTES as u64) != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "file length not ready for overwrite",
+                ));
+            }
+            file.seek(SeekFrom::Start(offset))?;
+            file.write_all(&entry.encode())
+        }
+    }
+}
+
+impl CompletionStore {
+    fn next_timestamp(&self, now_ms: u64) -> u64 {
+        let prev = self.last_ts.load(Ordering::Relaxed);
+        let next = now_ms.max(prev.saturating_add(1));
+        self.last_ts.store(next, Ordering::Relaxed);
+        next
+    }
+
+    fn record(self: &Arc<Self>, key: u128, account: u64) {
+        self.record_at(key, account, unix_ms());
+    }
+
+    fn record_at(self: &Arc<Self>, key: u128, account: u64, now_ms: u64) {
+        let (op, entry, capacity, epoch, previous, done) = {
+            let mut ring = self.ring.lock();
+            if ring.get(key) == Some(account) {
+                return;
+            }
+            let ts_ms = self.next_timestamp(now_ms);
+            let entry = Completion {
+                key,
+                account,
+                ts_ms,
+            };
+            let op = ring.place(entry);
+            let capacity = ring.capacity;
+            let epoch = ring.epoch;
+            let (done, rx) = tokio::sync::oneshot::channel();
+            let previous = ring.tail.replace(rx);
+            (op, entry, capacity, epoch, previous, done)
+        };
+        self.persist_slot(op, entry, capacity, epoch, previous, done);
+    }
+
+    fn persist_slot(
+        self: &Arc<Self>,
+        op: SlotWrite,
+        entry: Completion,
+        capacity: usize,
+        epoch: u64,
+        previous: Option<tokio::sync::oneshot::Receiver<()>>,
+        done: tokio::sync::oneshot::Sender<()>,
+    ) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            let _ = done.send(());
+            return;
+        };
+        let store = Arc::clone(self);
+        handle.spawn(async move {
+            if let Some(prev) = previous {
+                let _ = prev.await;
+            }
+            let mut disk_guard = Arc::clone(&store.disk).lock_owned().await;
+            if disk_guard.is_none() {
+                let _ = done.send(());
+                return;
+            }
+            let store_for_io = Arc::clone(&store);
+            let join_res = tokio::task::spawn_blocking(move || {
+                let current_epoch = store_for_io.ring.lock().epoch;
+                if current_epoch != epoch {
+                    return;
+                }
+                let Some(file) = disk_guard.as_mut() else {
+                    return;
+                };
+                if let Err(err) = write_slot(file, op, entry, capacity) {
+                    tracing::warn!(
+                        error = %err,
+                        "写入 last-account.bin 失败，已暂停当前进程的文件写入"
+                    );
+                    *disk_guard = None;
+                }
+            })
+            .await;
+            if let Err(err) = join_res {
+                tracing::warn!(error = %err, "last-account.bin 后台写入任务异常");
+            }
+            let _ = done.send(());
+        });
+    }
+
+    /// 异步热调整容量：先 `.await` 取得文件锁，再把 owned guard 移入 `spawn_blocking` 完成整理与切换。
+    /// 同容量无操作；调大不整理文件；调小在 `ring` 锁外排序与写 0600 临时文件，rename 成功后再切换内存与句柄。
+    async fn resize(self: &Arc<Self>, path: PathBuf, capacity: usize) -> std::io::Result<()> {
+        if !crate::model::config::is_valid_last_account_capacity(capacity) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid completion ring capacity",
+            ));
+        }
+        let disk_guard = Arc::clone(&self.disk).lock_owned().await;
+        let store = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            store.resize_with_disk_guard(disk_guard, &path, capacity)
+        })
+        .await
+        .map_err(|err| std::io::Error::other(format!("resize task failed: {err}")))?
+    }
+
+    fn resize_with_disk_guard(
+        &self,
+        mut disk_guard: tokio::sync::OwnedMutexGuard<Option<std::fs::File>>,
+        path: &Path,
+        capacity: usize,
+    ) -> std::io::Result<()> {
+        {
+            let mut ring = self.ring.lock();
+            if capacity == ring.capacity {
+                return Ok(());
+            }
+            if capacity > ring.capacity {
+                ring.capacity = capacity;
+                ring.revision = ring.revision.wrapping_add(1);
+                return Ok(());
+            }
+        }
+        if disk_guard.is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "last-account.bin file handle unavailable",
+            ));
+        }
+
+        let tmp = temp_ring_path(path);
+        for attempt in 0..2 {
+            // 仅在短暂内存锁内克隆轻量快照，排序重建与临时文件落盘全部在锁外完成
+            let (snapshot_rev, snapshot_epoch, slots_snapshot) = {
+                let mut ring = self.ring.lock();
+                if capacity == ring.capacity {
+                    return Ok(());
+                }
+                if capacity > ring.capacity {
+                    ring.capacity = capacity;
+                    ring.revision = ring.revision.wrapping_add(1);
+                    return Ok(());
+                }
+                (ring.revision, ring.epoch, ring.slots.clone())
+            };
+
+            let candidate = CompletionRing::retained_from_slots(
+                &slots_snapshot,
+                capacity,
+                snapshot_epoch,
+                snapshot_rev,
+            );
+            let staged_file = stage_ring(&tmp, &candidate)?;
+
+            let mut ring = self.ring.lock();
+            if ring.revision != snapshot_rev {
+                drop(ring);
+                drop(staged_file);
+                let _ = std::fs::remove_file(&tmp);
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "completion ring updated concurrently during resize",
+                ));
+            }
+
+            if let Err(err) = std::fs::rename(&tmp, path) {
+                drop(ring);
+                drop(staged_file);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err);
+            }
+
+            // rename 成功后再做零分配状态切换：保留最新异步写链尾并推进 epoch，拦截旧偏移写
+            let mut committed = candidate;
+            committed.tail = ring.tail.take();
+            committed.epoch = ring.epoch.wrapping_add(1);
+            committed.revision = ring.revision.wrapping_add(1);
+            *ring = committed;
+            *disk_guard = Some(staged_file);
+            return Ok(());
+        }
+
+        unreachable!("resize loop exits on every branch")
+    }
+}
+
 fn is_live(last_used: Instant, now: Instant) -> bool {
     now.saturating_duration_since(last_used) < BINDING_IDLE_TTL
 }
@@ -87,6 +710,8 @@ pub struct Affinity {
     preferred: AtomicU64,
     rebinds: AtomicU64,
     prefix_hits: AtomicU64,
+    completions: Arc<CompletionStore>,
+    wrap_history_on_account_switch: AtomicBool,
 }
 
 impl Affinity {
@@ -143,6 +768,125 @@ impl Affinity {
             rebinds: self.rebinds.load(Ordering::Relaxed),
             prefix_hits: self.prefix_hits.load(Ordering::Relaxed),
         }
+    }
+
+    /// 启动时打开并重放 `last-account.bin`，加载完成索引
+    pub(crate) async fn init_completion_ring(&self, path: PathBuf, capacity: usize) {
+        let capacity = capacity.max(1);
+        let store = Arc::clone(&self.completions);
+        let mut disk_guard = Arc::clone(&store.disk).lock_owned().await;
+        let store_for_io = Arc::clone(&store);
+        let path_for_load = path.clone();
+        let join_res = tokio::task::spawn_blocking(move || {
+            let mut file = match open_ring(&path_for_load) {
+                Ok(file) => file,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "打开 last-account.bin 失败，本进程将仅使用内存完成索引"
+                    );
+                    *store_for_io.ring.lock() = CompletionRing::new(capacity);
+                    *disk_guard = None;
+                    return None;
+                }
+            };
+            let loaded = match CompletionRing::load(&mut file, capacity) {
+                Ok(loaded) => loaded,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "读取 last-account.bin 失败，保留原文件并仅使用内存完成索引"
+                    );
+                    *store_for_io.ring.lock() = CompletionRing::new(capacity);
+                    *disk_guard = None;
+                    return None;
+                }
+            };
+            let count = loaded.count();
+            let unique = loaded.latest.len();
+            let effective_capacity = loaded.capacity;
+            let needs_compact = count > capacity;
+            *store_for_io.ring.lock() = loaded;
+            *disk_guard = Some(file);
+            Some((count, unique, effective_capacity, needs_compact))
+        })
+        .await;
+        match join_res {
+            Ok(Some((count, _unique, effective_capacity, true))) => {
+                match store.resize(path, capacity).await {
+                    Ok(()) => {
+                        let (new_cap, new_unique, new_records) = {
+                            let ring = store.ring.lock();
+                            (ring.capacity, ring.latest.len(), ring.count())
+                        };
+                        tracing::info!(
+                            previous_records = count,
+                            records = new_records,
+                            sessions = new_unique,
+                            capacity = new_cap,
+                            "已加载并整理超限的上次完成账号索引 last-account.bin"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            configured_capacity = capacity,
+                            effective_capacity,
+                            "启动整理超限 last-account.bin 失败，保留原文件并继续使用原有效容量"
+                        );
+                    }
+                }
+            }
+            Ok(Some((count, unique, effective_capacity, false))) => {
+                tracing::info!(
+                    records = count,
+                    sessions = unique,
+                    capacity = effective_capacity,
+                    "已加载上次完成账号索引 last-account.bin"
+                );
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "初始化 last-account.bin 后台任务异常，本进程将仅使用内存完成索引"
+                );
+                *store.ring.lock() = CompletionRing::new(capacity);
+                *store.disk.lock().await = None;
+            }
+        }
+    }
+
+    /// 查询会话上一次完整产出响应的凭据 ID（不续期）
+    pub(crate) fn last_completed_account(&self, conversation: &str) -> Option<u64> {
+        let key = conversation_key(conversation)?;
+        self.completions.ring.lock().get(key)
+    }
+
+    /// 返回当前完成索引的 `(capacity, 去重会话数)`
+    pub(crate) fn completion_status(&self) -> (usize, usize) {
+        let ring = self.completions.ring.lock();
+        (ring.capacity, ring.latest.len())
+    }
+
+    /// 异步热调整完成索引容量（先 `.await` 取得文件锁，再在 `spawn_blocking` 中做磁盘整理）
+    pub(crate) async fn resize_completion_ring(
+        &self,
+        path: PathBuf,
+        capacity: usize,
+    ) -> std::io::Result<()> {
+        self.completions.resize(path, capacity).await
+    }
+
+    /// 换号时将历史转成文本的运行时开关
+    pub(crate) fn wrap_history_on_account_switch(&self) -> bool {
+        self.wrap_history_on_account_switch.load(Ordering::Relaxed)
+    }
+
+    /// 热更新换号时将历史转成文本的开关
+    pub(crate) fn set_wrap_history_on_account_switch(&self, enabled: bool) {
+        self.wrap_history_on_account_switch
+            .store(enabled, Ordering::Relaxed);
     }
 
     fn preferred_at(&self, keys: &RouteKeys, now: Instant) -> Option<u64> {
@@ -222,6 +966,9 @@ impl Affinity {
     }
 
     fn on_completed_at(&self, keys: &RouteKeys, account: u64, now: Instant) {
+        if let Some(key) = conversation_key(&keys.conversation) {
+            self.completions.record(key, account);
+        }
         self.complete_conversation(&keys.conversation, account, now);
 
         let Some(family) = &keys.prefix_family else {
@@ -503,5 +1250,885 @@ mod tests {
         let bindings = affinity.bindings.lock();
         assert_eq!(bindings.len(), MAX_BINDINGS);
         assert!(!bindings.contains_key("k0"), "最久未用的绑定应被淘汰");
+    }
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("kiro-affinity-{label}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn file(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn new_conv_id() -> (String, u128) {
+        let u = uuid::Uuid::new_v4();
+        (u.to_string(), u.as_u128())
+    }
+
+    async fn flush_writes(affinity: &Affinity) {
+        let rx = affinity.completions.ring.lock().tail.take();
+        if let Some(rx) = rx {
+            let _ = rx.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn wrap_history_last_completed_only() {
+        let dir = TestDir::new("last-completed");
+        let path = dir.file("last-account.bin");
+        let affinity = Affinity::new();
+        assert!(!affinity.wrap_history_on_account_switch());
+        affinity.set_wrap_history_on_account_switch(true);
+        assert!(affinity.wrap_history_on_account_switch());
+        affinity.set_wrap_history_on_account_switch(false);
+        assert!(!affinity.wrap_history_on_account_switch());
+
+        affinity.init_completion_ring(path.clone(), 16).await;
+        assert_eq!(affinity.completion_status(), (16, 0));
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+
+        let (conv, _key) = new_conv_id();
+        let rk = keys(&conv, None);
+        assert_eq!(affinity.last_completed_account(&conv), None);
+        assert_eq!(affinity.last_completed_account("not-a-uuid"), None);
+
+        // 路由和限流不写完成索引
+        let t0 = Instant::now();
+        affinity.on_routed_at(&rk, 7, Placement::Fresh, t0);
+        affinity.on_routed_at(&rk, 8, Placement::Spilled, t0);
+        affinity.on_upstream_throttled(&conv, 7);
+        assert_eq!(affinity.last_completed_account(&conv), None);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+
+        // 首次完成（prefix_family = None 也应记录）
+        affinity.on_completed_at(&rk, 7, t0);
+        flush_writes(&affinity).await;
+        assert_eq!(affinity.last_completed_account(&conv), Some(7));
+        assert_eq!(affinity.completion_status(), (16, 1));
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), SLOT_BYTES as u64);
+
+        let bytes_after_first = std::fs::read(&path).unwrap();
+        let (ts_before, rev_before, oldest_before, slots_before) = {
+            let ring = affinity.completions.ring.lock();
+            (
+                affinity.completions.last_ts.load(Ordering::Relaxed),
+                ring.revision,
+                ring.oldest.peek().copied(),
+                ring.slots.clone(),
+            )
+        };
+
+        // 查询和同号再次完成：不改时间戳、堆、版本、文件或长度
+        assert_eq!(affinity.last_completed_account(&conv), Some(7));
+        affinity.on_completed_at(&rk, 7, t0 + Duration::from_secs(10));
+        flush_writes(&affinity).await;
+        {
+            let ring = affinity.completions.ring.lock();
+            assert_eq!(
+                affinity.completions.last_ts.load(Ordering::Relaxed),
+                ts_before
+            );
+            assert_eq!(ring.revision, rev_before);
+            assert_eq!(ring.oldest.peek().copied(), oldest_before);
+            assert_eq!(ring.slots, slots_before);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), bytes_after_first);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), SLOT_BYTES as u64);
+
+        // 换号完成：写入新槽，去重会话数仍为 1
+        affinity.on_completed_at(&rk, 8, t0 + Duration::from_secs(20));
+        flush_writes(&affinity).await;
+        assert_eq!(affinity.last_completed_account(&conv), Some(8));
+        assert_eq!(affinity.completion_status(), (16, 1));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            (2 * SLOT_BYTES) as u64
+        );
+
+        // 失败/限流解绑不覆盖完成索引
+        for _ in 0..THROTTLE_UNBIND_THRESHOLD {
+            affinity.on_upstream_throttled(&conv, 8);
+        }
+        assert_eq!(
+            affinity.preferred_at(&rk, t0 + Duration::from_secs(21)),
+            None
+        );
+        assert_eq!(affinity.last_completed_account(&conv), Some(8));
+
+        // 切回原号完成
+        affinity.on_completed_at(&rk, 7, t0 + Duration::from_secs(30));
+        flush_writes(&affinity).await;
+        assert_eq!(affinity.last_completed_account(&conv), Some(7));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            (3 * SLOT_BYTES) as u64
+        );
+
+        // 绑定空闲过期后仍知上次完成账号
+        let expired = t0 + Duration::from_secs(30) + BINDING_IDLE_TTL;
+        assert_eq!(affinity.preferred_at(&rk, expired), None);
+        assert_eq!(affinity.last_completed_account(&conv), Some(7));
+
+        // 账号 ID 为 0 仍可区分于未知
+        let (conv_zero, _) = new_conv_id();
+        affinity.on_completed_at(&keys(&conv_zero, None), 0, expired);
+        flush_writes(&affinity).await;
+        assert_eq!(affinity.last_completed_account(&conv_zero), Some(0));
+        assert_eq!(affinity.completion_status(), (16, 2));
+    }
+
+    #[tokio::test]
+    async fn wrap_history_ring_replay() {
+        let dir = TestDir::new("ring-replay");
+        let path = dir.file("last-account.bin");
+        let affinity = Affinity::new();
+        affinity.init_completion_ring(path.clone(), 16).await;
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // 前两条写入分别变为 32 / 64 B，验证小端解码
+        let (conv1, key1) = new_conv_id();
+        affinity.on_completed(&keys(&conv1, None), 42);
+        flush_writes(&affinity).await;
+        let raw1 = std::fs::read(&path).unwrap();
+        assert_eq!(raw1.len(), SLOT_BYTES);
+        assert_eq!(u128::from_le_bytes(raw1[0..16].try_into().unwrap()), key1);
+        assert_eq!(u64::from_le_bytes(raw1[16..24].try_into().unwrap()), 42);
+        assert!(u64::from_le_bytes(raw1[24..32].try_into().unwrap()) > 0);
+
+        let (conv2, key2) = new_conv_id();
+        affinity.on_completed(&keys(&conv2, None), 99);
+        flush_writes(&affinity).await;
+        let raw2 = std::fs::read(&path).unwrap();
+        assert_eq!(raw2.len(), 2 * SLOT_BYTES);
+        assert_eq!(u128::from_le_bytes(raw2[32..48].try_into().unwrap()), key2);
+        assert_eq!(u64::from_le_bytes(raw2[48..56].try_into().unwrap()), 99);
+        assert!(u64::from_le_bytes(raw2[56..64].try_into().unwrap()) > 0);
+
+        // 手工构造同键乱序与同戳并列记录，验证重放规则
+        let replay_path = dir.file("replay.bin");
+        let (conv_a, key_a) = new_conv_id();
+        let (conv_b, key_b) = new_conv_id();
+        let mut data = Vec::new();
+        // 同键乱序：大时间戳在前，小时间戳在后 -> 取大时间戳（account 10）
+        data.extend_from_slice(
+            &Completion {
+                key: key_a,
+                account: 10,
+                ts_ms: 500,
+            }
+            .encode(),
+        );
+        data.extend_from_slice(
+            &Completion {
+                key: key_a,
+                account: 20,
+                ts_ms: 300,
+            }
+            .encode(),
+        );
+        // 同时间戳：偏移大的在后 -> 取较大偏移（account 40）
+        data.extend_from_slice(
+            &Completion {
+                key: key_b,
+                account: 30,
+                ts_ms: 400,
+            }
+            .encode(),
+        );
+        data.extend_from_slice(
+            &Completion {
+                key: key_b,
+                account: 40,
+                ts_ms: 400,
+            }
+            .encode(),
+        );
+        std::fs::write(&replay_path, &data).unwrap();
+
+        let reopened = Affinity::new();
+        reopened.init_completion_ring(replay_path.clone(), 16).await;
+        assert_eq!(reopened.last_completed_account(&conv_a), Some(10));
+        assert_eq!(reopened.last_completed_account(&conv_b), Some(40));
+        assert_eq!(reopened.completion_status(), (16, 2));
+
+        // 重启后未满仍在末尾追加
+        let (conv_c, key_c) = new_conv_id();
+        reopened.on_completed(&keys(&conv_c, None), 77);
+        flush_writes(&reopened).await;
+        let after = std::fs::read(&replay_path).unwrap();
+        assert_eq!(after.len(), 5 * SLOT_BYTES);
+        assert_eq!(&after[..4 * SLOT_BYTES], data.as_slice());
+        let tail = Completion::decode(after[4 * SLOT_BYTES..].try_into().unwrap()).unwrap();
+        assert_eq!(tail.key, key_c);
+        assert_eq!(tail.account, 77);
+    }
+
+    #[tokio::test]
+    async fn wrap_history_ring_recovery() {
+        let dir = TestDir::new("ring-recovery");
+        let (conv_a, key_a) = new_conv_id();
+        let (conv_b, key_b) = new_conv_id();
+        let valid_a = Completion {
+            key: key_a,
+            account: 11,
+            ts_ms: 100,
+        }
+        .encode();
+        let valid_b = Completion {
+            key: key_b,
+            account: 22,
+            ts_ms: 200,
+        }
+        .encode();
+
+        // 完整记录后跟 1..=31 B 残尾，重开只截尾
+        for tail_len in 1..SLOT_BYTES {
+            let path = dir.file(&format!("tail-{tail_len}.bin"));
+            let mut raw = Vec::with_capacity(2 * SLOT_BYTES + tail_len);
+            raw.extend_from_slice(&valid_a);
+            raw.extend_from_slice(&valid_b);
+            raw.extend(std::iter::repeat_n(0xABu8, tail_len));
+            std::fs::write(&path, &raw).unwrap();
+
+            let affinity = Affinity::new();
+            affinity.init_completion_ring(path.clone(), 8).await;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().len(),
+                (2 * SLOT_BYTES) as u64
+            );
+            assert_eq!(affinity.last_completed_account(&conv_a), Some(11));
+            assert_eq!(affinity.last_completed_account(&conv_b), Some(22));
+        }
+
+        // 全零及各类损坏完整槽不挪动后续物理偏移，且满表后优先复用
+        let corrupt_path = dir.file("corrupt.bin");
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&valid_a); // slot 0
+        raw.extend_from_slice(&[0u8; SLOT_BYTES]); // slot 1: 全零
+        // slot 2: 非法 UUID v4（version = 1）
+        let mut bad_uuid = valid_a;
+        let v1_key = uuid::Uuid::parse_str("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
+            .unwrap()
+            .as_u128();
+        bad_uuid[0..16].copy_from_slice(&v1_key.to_le_bytes());
+        raw.extend_from_slice(&bad_uuid);
+        // slot 3: 时间戳为 0
+        let mut zero_ts = valid_a;
+        zero_ts[24..32].copy_from_slice(&0u64.to_le_bytes());
+        raw.extend_from_slice(&zero_ts);
+        // slot 4: 极端非法时间戳
+        let mut extreme_ts = valid_a;
+        extreme_ts[24..32].copy_from_slice(&u64::MAX.to_le_bytes());
+        raw.extend_from_slice(&extreme_ts);
+        raw.extend_from_slice(&valid_b); // slot 5
+        std::fs::write(&corrupt_path, &raw).unwrap();
+
+        let affinity = Affinity::new();
+        affinity.init_completion_ring(corrupt_path.clone(), 6).await;
+        {
+            let ring = affinity.completions.ring.lock();
+            assert_eq!(ring.count(), 6);
+            assert!(ring.slots[0].is_some());
+            assert!(ring.slots[1].is_none());
+            assert!(ring.slots[2].is_none());
+            assert!(ring.slots[3].is_none());
+            assert!(ring.slots[4].is_none());
+            assert!(ring.slots[5].is_some());
+        }
+        assert_eq!(affinity.last_completed_account(&conv_a), Some(11));
+        assert_eq!(affinity.last_completed_account(&conv_b), Some(22));
+        assert_eq!(affinity.completion_status(), (6, 2));
+
+        // 后续 4 次写入应优先复用损坏槽 1..=4，不动槽 0 和槽 5
+        for acc in 100..104u64 {
+            let (c, _) = new_conv_id();
+            affinity.on_completed(&keys(&c, None), acc);
+        }
+        flush_writes(&affinity).await;
+        let after = std::fs::read(&corrupt_path).unwrap();
+        assert_eq!(after.len(), 6 * SLOT_BYTES);
+        assert_eq!(&after[0..SLOT_BYTES], &valid_a);
+        assert_eq!(&after[5 * SLOT_BYTES..6 * SLOT_BYTES], &valid_b);
+        assert_eq!(affinity.last_completed_account(&conv_a), Some(11));
+        assert_eq!(affinity.last_completed_account(&conv_b), Some(22));
+        assert_eq!(affinity.completion_status(), (6, 6));
+    }
+
+    #[tokio::test]
+    async fn wrap_history_ring_clock() {
+        let dir = TestDir::new("ring-clock");
+        let path = dir.file("last-account.bin");
+        let affinity = Affinity::new();
+        affinity.init_completion_ring(path.clone(), 4).await;
+
+        let (c1, k1) = new_conv_id();
+        let (c2, k2) = new_conv_id();
+        let (c3, k3) = new_conv_id();
+        let (c4, k4) = new_conv_id();
+        let (c5, k5) = new_conv_id();
+
+        // 同毫秒注入 -> 严格递增 1000, 1001, 1002
+        affinity.completions.record_at(k1, 1, 1000);
+        affinity.completions.record_at(k2, 2, 1000);
+        affinity.completions.record_at(k3, 3, 1000);
+        // 进程内时钟回拨 -> 仍严格递增为 1003
+        affinity.completions.record_at(k4, 4, 500);
+        {
+            let ring = affinity.completions.ring.lock();
+            let ts: Vec<u64> = ring.slots.iter().map(|s| s.unwrap().ts_ms).collect();
+            assert_eq!(ts, vec![1000, 1001, 1002, 1003]);
+        }
+
+        // 满表后进程内回拨仍淘汰最旧槽 0（ts=1000），新记录时间戳为 1004
+        affinity.completions.record_at(k5, 5, 400);
+        flush_writes(&affinity).await;
+        assert_eq!(affinity.last_completed_account(&c1), None);
+        assert_eq!(affinity.last_completed_account(&c5), Some(5));
+        {
+            let ring = affinity.completions.ring.lock();
+            assert_eq!(ring.slots[0].unwrap().ts_ms, 1004);
+            assert_eq!(ring.slots[0].unwrap().key, k5);
+        }
+
+        // 重启后时钟大幅回拨：槽内现有 ts = [1004, 1001, 1002, 1003]
+        let restarted = Affinity::new();
+        restarted.init_completion_ring(path.clone(), 4).await;
+        let (c6, k6) = new_conv_id();
+        let (c7, k7) = new_conv_id();
+        // 首次回拨写淘汰最小戳槽 1（ts=1001），写入 ts=500
+        restarted.completions.record_at(k6, 6, 500);
+        assert_eq!(restarted.last_completed_account(&c2), None);
+        assert_eq!(restarted.last_completed_account(&c6), Some(6));
+        // 再次写入时槽 1（ts=500）成为全表最小戳而被选中覆盖
+        restarted.completions.record_at(k7, 7, 501);
+        flush_writes(&restarted).await;
+        assert_eq!(restarted.last_completed_account(&c6), None);
+        assert_eq!(restarted.last_completed_account(&c7), Some(7));
+        assert_eq!(restarted.last_completed_account(&c3), Some(3));
+        assert_eq!(restarted.last_completed_account(&c4), Some(4));
+        assert_eq!(restarted.last_completed_account(&c5), Some(5));
+    }
+
+    #[tokio::test]
+    async fn wrap_history_ring_wraparound() {
+        let dir = TestDir::new("ring-wraparound");
+
+        // 1. 实写第 9,999、10,000、10,001 条，核对文件长度
+        let default_path = dir.file("default-10k.bin");
+        let affinity = Affinity::new();
+        let default_cap = crate::model::config::default_last_account_capacity();
+        assert_eq!(default_cap, 10_000);
+        affinity
+            .init_completion_ring(default_path.clone(), default_cap)
+            .await;
+
+        let (first_conv, _) = new_conv_id();
+        affinity.on_completed(&keys(&first_conv, None), 1);
+        for i in 1..9_999u64 {
+            let (c, _) = new_conv_id();
+            affinity.on_completed(&keys(&c, None), i + 1);
+        }
+        flush_writes(&affinity).await;
+        assert_eq!(std::fs::metadata(&default_path).unwrap().len(), 319_968);
+
+        let (conv_10000, _) = new_conv_id();
+        affinity.on_completed(&keys(&conv_10000, None), 10_000);
+        flush_writes(&affinity).await;
+        assert_eq!(std::fs::metadata(&default_path).unwrap().len(), 320_000);
+        assert_eq!(affinity.last_completed_account(&first_conv), Some(1));
+
+        let (conv_10001, _) = new_conv_id();
+        affinity.on_completed(&keys(&conv_10001, None), 10_001);
+        flush_writes(&affinity).await;
+        assert_eq!(std::fs::metadata(&default_path).unwrap().len(), 320_000);
+        assert_eq!(affinity.last_completed_account(&first_conv), None);
+        assert_eq!(affinity.last_completed_account(&conv_10000), Some(10_000));
+        assert_eq!(affinity.last_completed_account(&conv_10001), Some(10_001));
+
+        // 2. 满文件最小戳在第 37 槽，仅 [1184, 1216) 可变；下一次重新取堆顶而非第 38 槽
+        let slot37_path = dir.file("slot37.bin");
+        let total_slots = 64usize;
+        let mut initial_bytes = Vec::with_capacity(total_slots * SLOT_BYTES);
+        for i in 0..total_slots {
+            let (_, k) = new_conv_id();
+            let ts_ms = match i {
+                37 => 100, // 最小戳
+                12 => 200, // 次小戳（不是 38 槽）
+                38 => 5000,
+                _ => 1000 + i as u64,
+            };
+            initial_bytes.extend_from_slice(
+                &Completion {
+                    key: k,
+                    account: i as u64,
+                    ts_ms,
+                }
+                .encode(),
+            );
+        }
+        std::fs::write(&slot37_path, &initial_bytes).unwrap();
+
+        let aff37 = Affinity::new();
+        aff37
+            .init_completion_ring(slot37_path.clone(), total_slots)
+            .await;
+        let before = std::fs::read(&slot37_path).unwrap();
+        let (_, k_new1) = new_conv_id();
+        aff37.completions.record_at(k_new1, 777, 9000);
+        flush_writes(&aff37).await;
+        let after1 = std::fs::read(&slot37_path).unwrap();
+        assert_eq!(after1.len(), before.len());
+        assert_eq!(&before[..1184], &after1[..1184]);
+        assert_eq!(&before[1216..], &after1[1216..]);
+        assert_ne!(&before[1184..1216], &after1[1184..1216]);
+
+        // 下一次必须重写堆顶槽 12（[384, 416)），而不是第 38 槽（[1216, 1248)）
+        let (_, k_new2) = new_conv_id();
+        aff37.completions.record_at(k_new2, 888, 9001);
+        flush_writes(&aff37).await;
+        let after2 = std::fs::read(&slot37_path).unwrap();
+        assert_eq!(&after1[1216..1248], &after2[1216..1248]);
+        let slot12_start = 12 * SLOT_BYTES;
+        let slot12_end = 13 * SLOT_BYTES;
+        assert_eq!(&after1[..slot12_start], &after2[..slot12_start]);
+        assert_eq!(&after1[slot12_end..], &after2[slot12_end..]);
+        assert_ne!(
+            &after1[slot12_start..slot12_end],
+            &after2[slot12_start..slot12_end]
+        );
+
+        // 3. 同戳淘汰较小偏移
+        let tie_path = dir.file("tie.bin");
+        let (c_t0, k_t0) = new_conv_id();
+        let (c_t1, k_t1) = new_conv_id();
+        let (c_t2, k_t2) = new_conv_id();
+        let (c_t3, k_t3) = new_conv_id();
+        let mut tie_raw = Vec::new();
+        for (k, acc, ts) in [
+            (k_t0, 0, 500),
+            (k_t1, 1, 100),
+            (k_t2, 2, 500),
+            (k_t3, 3, 100),
+        ] {
+            tie_raw.extend_from_slice(
+                &Completion {
+                    key: k,
+                    account: acc,
+                    ts_ms: ts,
+                }
+                .encode(),
+            );
+        }
+        std::fs::write(&tie_path, &tie_raw).unwrap();
+        let aff_tie = Affinity::new();
+        aff_tie.init_completion_ring(tie_path.clone(), 4).await;
+        let (_, k_t4) = new_conv_id();
+        aff_tie.completions.record_at(k_t4, 4, 600);
+        flush_writes(&aff_tie).await;
+        assert_eq!(
+            aff_tie.last_completed_account(&c_t1),
+            None,
+            "同戳应先淘汰较小偏移槽 1"
+        );
+        assert_eq!(aff_tie.last_completed_account(&c_t3), Some(3));
+        assert_eq!(aff_tie.last_completed_account(&c_t0), Some(0));
+        assert_eq!(aff_tie.last_completed_account(&c_t2), Some(2));
+
+        // 4. 跨过末槽重新使用首槽 + 重复键旧槽淘汰不误删新映射
+        let dup_path = dir.file("dup-wrap.bin");
+        let aff_dup = Affinity::new();
+        aff_dup.init_completion_ring(dup_path.clone(), 3).await;
+        let (c_dup, k_dup) = new_conv_id();
+        let (c_mid, k_mid) = new_conv_id();
+        let (c_last, k_last) = new_conv_id();
+        aff_dup.completions.record_at(k_dup, 1, 10); // slot 0
+        aff_dup.completions.record_at(k_mid, 2, 20); // slot 1
+        aff_dup.completions.record_at(k_dup, 99, 30); // slot 2（同键新值）
+        assert_eq!(aff_dup.last_completed_account(&c_dup), Some(99));
+        // 跨过末槽 2 后复用首槽 0（旧 c_dup），不得误删槽 2 的最新映射
+        aff_dup.completions.record_at(k_last, 3, 40); // overwrite slot 0
+        flush_writes(&aff_dup).await;
+        assert_eq!(aff_dup.last_completed_account(&c_dup), Some(99));
+        assert_eq!(aff_dup.last_completed_account(&c_mid), Some(2));
+        assert_eq!(aff_dup.last_completed_account(&c_last), Some(3));
+        assert_eq!(
+            aff_dup.completions.ring.lock().slots[0].unwrap().key,
+            k_last
+        );
+
+        // 5. 并发追加到覆盖的顺序一致性：等待最后通知后重开核对
+        let conc_path = dir.file("concurrent.bin");
+        let aff_conc = Arc::new(Affinity::new());
+        aff_conc.init_completion_ring(conc_path.clone(), 8).await;
+        let mut convs = Vec::with_capacity(24);
+        let mut handles = Vec::with_capacity(24);
+        for i in 0..24u64 {
+            let (c, _) = new_conv_id();
+            convs.push(c.clone());
+            let aff = Arc::clone(&aff_conc);
+            handles.push(tokio::spawn(async move {
+                aff.on_completed(&keys(&c, None), i + 1);
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        flush_writes(&aff_conc).await;
+        assert_eq!(
+            std::fs::metadata(&conc_path).unwrap().len(),
+            (8 * SLOT_BYTES) as u64
+        );
+
+        let expected: Vec<(String, Option<u64>)> = convs
+            .iter()
+            .map(|c| (c.clone(), aff_conc.last_completed_account(c)))
+            .collect();
+        assert_eq!(expected.iter().filter(|(_, v)| v.is_some()).count(), 8);
+
+        let reopened = Affinity::new();
+        reopened.init_completion_ring(conc_path.clone(), 8).await;
+        for (c, want) in expected {
+            assert_eq!(reopened.last_completed_account(&c), want);
+        }
+    }
+
+    #[tokio::test]
+    async fn wrap_history_ring_resize() {
+        let dir = TestDir::new("ring-resize");
+        let path = dir.file("last-account.bin");
+        let affinity = Arc::new(Affinity::new());
+        affinity.init_completion_ring(path.clone(), 4).await;
+
+        // 1. 小容量满表调大：原文件逐字节不变，下一条追加到末尾
+        let (c1, k1) = new_conv_id();
+        let (c2, k2) = new_conv_id();
+        let (c3, k3) = new_conv_id();
+        let (c4, k4) = new_conv_id();
+        affinity.completions.record_at(k1, 1, 100);
+        affinity.completions.record_at(k2, 2, 200);
+        affinity.completions.record_at(k3, 3, 300);
+        affinity.completions.record_at(k4, 4, 400);
+        flush_writes(&affinity).await;
+        let before_grow = std::fs::read(&path).unwrap();
+        assert_eq!(before_grow.len(), 4 * SLOT_BYTES);
+
+        affinity
+            .resize_completion_ring(path.clone(), 6)
+            .await
+            .unwrap();
+        assert_eq!(affinity.completion_status(), (6, 4));
+        assert_eq!(std::fs::read(&path).unwrap(), before_grow);
+
+        let (c5, k5) = new_conv_id();
+        affinity.completions.record_at(k5, 5, 500);
+        flush_writes(&affinity).await;
+        let after_grow = std::fs::read(&path).unwrap();
+        assert_eq!(after_grow.len(), 5 * SLOT_BYTES);
+        assert_eq!(&after_grow[..4 * SLOT_BYTES], before_grow.as_slice());
+        assert_eq!(affinity.last_completed_account(&c1), Some(1));
+        assert_eq!(affinity.last_completed_account(&c2), Some(2));
+        assert_eq!(affinity.last_completed_account(&c3), Some(3));
+        assert_eq!(affinity.last_completed_account(&c4), Some(4));
+        assert_eq!(affinity.last_completed_account(&c5), Some(5));
+
+        // 2. 调小：物理偏移与时间戳先后不一致、同戳、同键记录，仅保留最新 N 条物理记录
+        let shrink_path = dir.file("shrink.bin");
+        let (ca, ka) = new_conv_id();
+        let (cb, kb) = new_conv_id();
+        let (cc, kc) = new_conv_id();
+        let (cd, kd) = new_conv_id();
+        // 物理槽顺序刻意与时间戳不一致：
+        // slot 0: (ka, acc=10, ts=500)  -> 最新
+        // slot 1: (kb, acc=20, ts=200)  -> 同戳较小偏移（应被淘汰）
+        // slot 2: (kc, acc=30, ts=200)  -> 同戳较大偏移（保留，第 3 新）
+        // slot 3: (ka, acc=11, ts=100)  -> 同键旧记录（应被淘汰，但 ka 仍有 slot 0）
+        // slot 4: (kd, acc=40, ts=300)  -> 第 2 新
+        let mut raw = Vec::new();
+        for (k, acc, ts) in [
+            (ka, 10, 500),
+            (kb, 20, 200),
+            (kc, 30, 200),
+            (ka, 11, 100),
+            (kd, 40, 300),
+        ] {
+            raw.extend_from_slice(
+                &Completion {
+                    key: k,
+                    account: acc,
+                    ts_ms: ts,
+                }
+                .encode(),
+            );
+        }
+        std::fs::write(&shrink_path, &raw).unwrap();
+
+        let aff_shrink = Arc::new(Affinity::new());
+        aff_shrink
+            .init_completion_ring(shrink_path.clone(), 5)
+            .await;
+        aff_shrink
+            .resize_completion_ring(shrink_path.clone(), 3)
+            .await
+            .unwrap();
+
+        assert_eq!(aff_shrink.completion_status(), (3, 3));
+        assert_eq!(aff_shrink.last_completed_account(&ca), Some(10));
+        assert_eq!(aff_shrink.last_completed_account(&cb), None);
+        assert_eq!(aff_shrink.last_completed_account(&cc), Some(30));
+        assert_eq!(aff_shrink.last_completed_account(&cd), Some(40));
+        assert_eq!(
+            std::fs::metadata(&shrink_path).unwrap().len(),
+            (3 * SLOT_BYTES) as u64
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&shrink_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // 重开文件结果一致
+        let reopened = Affinity::new();
+        reopened.init_completion_ring(shrink_path.clone(), 3).await;
+        assert_eq!(reopened.completion_status(), (3, 3));
+        assert_eq!(reopened.last_completed_account(&ca), Some(10));
+        assert_eq!(reopened.last_completed_account(&cb), None);
+        assert_eq!(reopened.last_completed_account(&cc), Some(30));
+        assert_eq!(reopened.last_completed_account(&cd), Some(40));
+
+        // 3. 调小后仍未满：仍整理一次（清理损坏槽并收紧文件长度）
+        let sparse_path = dir.file("sparse.bin");
+        let mut sparse_raw = Vec::new();
+        sparse_raw.extend_from_slice(&[0u8; SLOT_BYTES]); // 损坏全零槽
+        sparse_raw.extend_from_slice(
+            &Completion {
+                key: ka,
+                account: 10,
+                ts_ms: 100,
+            }
+            .encode(),
+        );
+        std::fs::write(&sparse_path, &sparse_raw).unwrap();
+        let aff_sparse = Arc::new(Affinity::new());
+        aff_sparse
+            .init_completion_ring(sparse_path.clone(), 10)
+            .await;
+        aff_sparse
+            .resize_completion_ring(sparse_path.clone(), 5)
+            .await
+            .unwrap();
+        assert_eq!(aff_sparse.completion_status(), (5, 1));
+        assert_eq!(aff_sparse.last_completed_account(&ca), Some(10));
+        assert_eq!(
+            std::fs::metadata(&sparse_path).unwrap().len(),
+            SLOT_BYTES as u64
+        );
+
+        // 4. 启动超限整理：5 条记录以 capacity=2 启动，自动保留最新 2 条并整理文件
+        let boot_path = dir.file("boot-over.bin");
+        std::fs::write(&boot_path, &raw).unwrap();
+        let aff_boot = Affinity::new();
+        aff_boot.init_completion_ring(boot_path.clone(), 2).await;
+        assert_eq!(aff_boot.completion_status(), (2, 2));
+        assert_eq!(aff_boot.last_completed_account(&ca), Some(10));
+        assert_eq!(aff_boot.last_completed_account(&cd), Some(40));
+        assert_eq!(aff_boot.last_completed_account(&cc), None);
+        assert_eq!(aff_boot.last_completed_account(&cb), None);
+        assert_eq!(
+            std::fs::metadata(&boot_path).unwrap().len(),
+            (2 * SLOT_BYTES) as u64
+        );
+
+        // 5. 旧 epoch 排队写不得覆盖缩容后的新槽
+        let epoch_path = dir.file("epoch.bin");
+        let aff_epoch = Arc::new(Affinity::new());
+        aff_epoch.init_completion_ring(epoch_path.clone(), 4).await;
+        aff_epoch.completions.record_at(ka, 1, 100);
+        aff_epoch.completions.record_at(kb, 2, 200);
+        aff_epoch.completions.record_at(kc, 3, 300);
+        flush_writes(&aff_epoch).await;
+        let old_epoch = aff_epoch.completions.ring.lock().epoch;
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let (_, k_stale) = new_conv_id();
+        // 构造一个延迟到缩容之后才执行的旧 epoch 写任务
+        aff_epoch.completions.persist_slot(
+            SlotWrite::Overwrite(0),
+            Completion {
+                key: k_stale,
+                account: 999,
+                ts_ms: 999,
+            },
+            4,
+            old_epoch,
+            Some(gate_rx),
+            done_tx,
+        );
+        aff_epoch
+            .resize_completion_ring(epoch_path.clone(), 2)
+            .await
+            .unwrap();
+        let bytes_after_shrink = std::fs::read(&epoch_path).unwrap();
+        assert_eq!(bytes_after_shrink.len(), 2 * SLOT_BYTES);
+        // 放行旧 epoch 写任务，等待完成，验证新文件未被旧写篡改
+        let _ = gate_tx.send(());
+        let _ = done_rx.await;
+        assert_eq!(std::fs::read(&epoch_path).unwrap(), bytes_after_shrink);
+        assert_eq!(aff_epoch.last_completed_account(&cb), Some(2));
+        assert_eq!(aff_epoch.last_completed_account(&cc), Some(3));
+
+        // 旧 epoch 写跳过后，新句柄仍可正常写盘并跨重开持久化
+        let (c_after, k_after) = new_conv_id();
+        aff_epoch.completions.record_at(k_after, 77, 1000);
+        flush_writes(&aff_epoch).await;
+        let reopened_epoch = Affinity::new();
+        reopened_epoch
+            .init_completion_ring(epoch_path.clone(), 2)
+            .await;
+        assert_eq!(reopened_epoch.completion_status(), (2, 2));
+        assert_eq!(reopened_epoch.last_completed_account(&c_after), Some(77));
+        assert_eq!(reopened_epoch.last_completed_account(&cc), Some(3));
+        assert_eq!(reopened_epoch.last_completed_account(&cb), None);
+    }
+
+    #[tokio::test]
+    async fn wrap_history_ring_resize_failure() {
+        let dir = TestDir::new("ring-resize-fail");
+        let path = dir.file("last-account.bin");
+        let tmp_blocker = temp_ring_path(&path);
+        let affinity = Arc::new(Affinity::new());
+        affinity.init_completion_ring(path.clone(), 4).await;
+
+        let (c1, k1) = new_conv_id();
+        let (c2, k2) = new_conv_id();
+        let (c3, k3) = new_conv_id();
+        affinity.completions.record_at(k1, 1, 100);
+        affinity.completions.record_at(k2, 2, 200);
+        affinity.completions.record_at(k3, 3, 300);
+        flush_writes(&affinity).await;
+
+        let bytes_before = std::fs::read(&path).unwrap();
+        let (cap_before, epoch_before, slots_before, latest_before, oldest_before) = {
+            let ring = affinity.completions.ring.lock();
+            (
+                ring.capacity,
+                ring.epoch,
+                ring.slots.clone(),
+                ring.latest.clone(),
+                ring.oldest.peek().copied(),
+            )
+        };
+
+        // 用同名目录阻断临时文件创建
+        std::fs::create_dir(&tmp_blocker).unwrap();
+        let res = affinity.resize_completion_ring(path.clone(), 2).await;
+        assert!(res.is_err());
+        assert!(tmp_blocker.is_dir(), "不得删除阻断目录");
+
+        // 容量、映射、堆、原文件字节完全不变
+        {
+            let ring = affinity.completions.ring.lock();
+            assert_eq!(ring.capacity, cap_before);
+            assert_eq!(ring.epoch, epoch_before);
+            assert_eq!(ring.slots, slots_before);
+            assert_eq!(ring.latest, latest_before);
+            assert_eq!(ring.oldest.peek().copied(), oldest_before);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), bytes_before);
+        assert_eq!(affinity.last_completed_account(&c1), Some(1));
+        assert_eq!(affinity.last_completed_account(&c2), Some(2));
+        assert_eq!(affinity.last_completed_account(&c3), Some(3));
+
+        // 解除阻断后仍可继续写入并成功缩容
+        std::fs::remove_dir(&tmp_blocker).unwrap();
+        let (c4, k4) = new_conv_id();
+        affinity.completions.record_at(k4, 4, 400);
+        flush_writes(&affinity).await;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            (4 * SLOT_BYTES) as u64
+        );
+        assert_eq!(affinity.last_completed_account(&c4), Some(4));
+
+        affinity
+            .resize_completion_ring(path.clone(), 2)
+            .await
+            .unwrap();
+        assert_eq!(affinity.completion_status(), (2, 2));
+        assert_eq!(affinity.last_completed_account(&c1), None);
+        assert_eq!(affinity.last_completed_account(&c2), None);
+        assert_eq!(affinity.last_completed_account(&c3), Some(3));
+        assert_eq!(affinity.last_completed_account(&c4), Some(4));
+
+        // 启动超限整理失败时：保留原文件与原有效容量，不用小上限错误寻址
+        let over_path = dir.file("boot-over-fail.bin");
+        let over_blocker = temp_ring_path(&over_path);
+        let mut over_raw = Vec::new();
+        let mut over_convs = Vec::new();
+        for idx in 0..5u64 {
+            let (c, k) = new_conv_id();
+            over_convs.push((c, idx + 1));
+            over_raw.extend_from_slice(
+                &Completion {
+                    key: k,
+                    account: idx + 1,
+                    ts_ms: 1000 + idx,
+                }
+                .encode(),
+            );
+        }
+        std::fs::write(&over_path, &over_raw).unwrap();
+        std::fs::create_dir(&over_blocker).unwrap();
+        let aff_over = Affinity::new();
+        aff_over.init_completion_ring(over_path.clone(), 2).await;
+        assert_eq!(aff_over.completion_status(), (5, 5));
+        assert_eq!(std::fs::read(&over_path).unwrap(), over_raw);
+        for (c, acc) in over_convs {
+            assert_eq!(aff_over.last_completed_account(&c), Some(acc));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wrap_history_open_ring_refuses_symlink() {
+        let dir = TestDir::new("ring-symlink");
+        let victim = dir.file("victim.bin");
+        std::fs::write(&victim, b"secret-content-must-not-change").unwrap();
+        let link = dir.file("last-account.bin");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        assert!(open_ring(&link).is_err());
+        let affinity = Affinity::new();
+        affinity.init_completion_ring(link.clone(), 8).await;
+        // 符号链接被拒绝，原文件未被截断或修改，进程降级为纯内存索引
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"secret-content-must-not-change"
+        );
+        assert!(affinity.completions.disk.lock().await.is_none());
+        assert_eq!(affinity.completion_status(), (8, 0));
     }
 }

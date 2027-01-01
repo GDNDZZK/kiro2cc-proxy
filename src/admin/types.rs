@@ -464,6 +464,37 @@ pub struct SetDumpKiroBodyRequest {
     pub enabled: bool,
 }
 
+/// 拒答会话拦截模式（查询响应与设置请求共用）
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefusalGuardConfig {
+    pub mode: crate::anthropic::refusal_guard::RefusalGuardMode,
+}
+
+/// 换号历史包裹设置请求（可单独或同时更新开关与记录上限）
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetWrapHistoryRequest {
+    pub enabled: Option<bool>,
+    pub capacity: Option<usize>,
+}
+
+/// 换号历史包裹设置查询响应
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WrapHistoryResponse {
+    pub enabled: bool,
+    pub capacity: usize,
+    pub entry_count: usize,
+}
+
+/// 拒答审计保留条数（查询响应与设置请求共用）
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefusalAuditConfig {
+    pub limit: usize,
+}
+
 /// DEBUG 日志开关查询响应
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

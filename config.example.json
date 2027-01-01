@@ -4,5 +4,9 @@
   "tlsBackend": "rustls",
   "region": "us-east-1",
   "adminPsw": "sk-admin-your-secret-key",
-  "clientTokenPassthrough": false
+  "clientTokenPassthrough": false,
+  "refusalGuard": "off",
+  "refusalAuditLimit": 1000,
+  "wrapHistoryOnAccountSwitch": false,
+  "lastAccountCapacity": 10000
 }

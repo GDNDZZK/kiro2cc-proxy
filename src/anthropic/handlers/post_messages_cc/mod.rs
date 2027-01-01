@@ -155,6 +155,25 @@ pub async fn post_messages_cc(
         }
     };
 
+    // 会话此前被拒答且历史里仍带着被拒内容：本地应答，不发往上游
+    let refusal_ticket = crate::anthropic::refusal_guard::SessionTicket::new(
+        &conversion_result.conversation_state.conversation_id,
+        payload.metadata.as_ref(),
+        identity.as_ref().map(|ext| ext.0.id),
+        &payload.messages,
+        &payload.model,
+        &body,
+    );
+    if let Some(resp) = refusal_ticket.as_ref().and_then(|t| {
+        t.intercept(
+            &payload.model,
+            payload.stream,
+            conversion_result.is_compact_request,
+        )
+    }) {
+        return resp;
+    }
+
     // 是否为 Claude Code /compact 压缩请求（决定上游超时：普通 180s / 压缩 1000s）
     let is_compact_request = conversion_result.is_compact_request;
     // 实际发往上游的 effort 与 thinking 预算（随 usage 记录入库）
@@ -242,6 +261,7 @@ pub async fn post_messages_cc(
             history_reasoning_replay,
             crate::model::usage::ApiFormat::CcMessages,
             api_key_in_flight,
+            refusal_ticket,
         )
         .await
     } else {
@@ -264,6 +284,7 @@ pub async fn post_messages_cc(
             history_thinking_loss,
             history_reasoning_replay,
             crate::model::usage::ApiFormat::CcMessages,
+            refusal_ticket,
         )
         .await
     }

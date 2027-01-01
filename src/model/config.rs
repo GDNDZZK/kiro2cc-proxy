@@ -171,6 +171,22 @@ pub struct Config {
     #[serde(default)]
     pub forward_suggestion_mode: bool,
 
+    /// 会话被上游拒答后，对其后续请求的本地处理：off（默认）/ block / reply
+    #[serde(default)]
+    pub refusal_guard: crate::anthropic::refusal_guard::RefusalGuardMode,
+
+    /// 换号续写时将历史消息转成纯文本开关（默认 false）
+    #[serde(default)]
+    pub wrap_history_on_account_switch: bool,
+
+    /// 换号时记录上次完成账号的环形表容量（物理记录条数，默认 10000）
+    #[serde(default = "default_last_account_capacity")]
+    pub last_account_capacity: usize,
+
+    /// 拒答审计日志保留条数（默认 1000，0 = 不记录）
+    #[serde(default = "default_refusal_audit_limit")]
+    pub refusal_audit_limit: usize,
+
     /// 思考内容文本化展示（仅 Claude Code 客户端）
     ///
     /// Claude Code 默认隐藏/折叠 thinking，长推理期间界面像卡住。开启后，出站 SSE 的
@@ -229,6 +245,10 @@ pub struct Config {
     /// 读到的已废弃配置项与环境变量（运行时元数据：加载时日志尚未初始化，由启动流程统一告警）
     #[serde(skip)]
     removed_settings: Vec<&'static str>,
+
+    /// 配置或环境变量中是否出现非法的 lastAccountCapacity（运行时元数据：加载时日志尚未初始化，由启动流程统一告警一次）
+    #[serde(skip)]
+    invalid_last_account_capacity: bool,
 }
 
 fn default_write_chunking_max_lines() -> u32 {
@@ -279,12 +299,29 @@ fn default_tls_backend() -> TlsBackend {
     TlsBackend::Rustls
 }
 
+fn default_refusal_audit_limit() -> usize {
+    crate::anthropic::refusal_audit::DEFAULT_LIMIT
+}
+
 fn default_load_balancing_mode() -> String {
     "priority".to_string()
 }
 
 fn default_model_cache_ttl_secs() -> u64 {
     3600
+}
+
+pub(crate) fn default_last_account_capacity() -> usize {
+    10_000
+}
+
+/// 校验 lastAccountCapacity 是否为正整数且 `cap * SLOT_BYTES` 不溢出 usize / u64
+pub(crate) fn is_valid_last_account_capacity(cap: usize) -> bool {
+    cap > 0
+        && cap
+            .checked_mul(crate::kiro::affinity::SLOT_BYTES)
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .is_some()
 }
 
 impl Default for Config {
@@ -318,6 +355,10 @@ impl Default for Config {
             models_official_aliases: false,
             output_tokens_include_thinking: false,
             forward_suggestion_mode: false,
+            refusal_guard: Default::default(),
+            wrap_history_on_account_switch: false,
+            last_account_capacity: default_last_account_capacity(),
+            refusal_audit_limit: default_refusal_audit_limit(),
             thinking_as_text: false,
             write_chunking_max_lines: default_write_chunking_max_lines(),
             dump_kiro_body: false,
@@ -325,6 +366,7 @@ impl Default for Config {
             debug_logs: false,
             config_path: None,
             removed_settings: Vec::new(),
+            invalid_last_account_capacity: false,
         }
     }
 }
@@ -358,8 +400,28 @@ impl Config {
         }
 
         let content = fs::read_to_string(path)?;
-        let mut config: Config = serde_json::from_str(&content)?;
-        config.removed_settings = removed_keys_in(&content)?;
+        let mut value: serde_json::Value = serde_json::from_str(&content)?;
+        let mut invalid_last_account_capacity = false;
+        if let Some(map) = value.as_object_mut()
+            && let Some(cap_val) = map.get_mut("lastAccountCapacity")
+        {
+            let valid = cap_val
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .is_some_and(is_valid_last_account_capacity);
+            if !valid {
+                *cap_val = serde_json::json!(default_last_account_capacity());
+                invalid_last_account_capacity = true;
+            }
+        }
+        let removed_settings = removed_keys_in_value(&value);
+        let mut config: Config = if invalid_last_account_capacity {
+            serde_json::from_value(value)?
+        } else {
+            serde_json::from_str(&content)?
+        };
+        config.removed_settings = removed_settings;
+        config.invalid_last_account_capacity = invalid_last_account_capacity;
         config.config_path = Some(path.to_path_buf());
         Ok(config)
     }
@@ -368,6 +430,11 @@ impl Config {
     /// 同账号前缀估算（见 `crate::cache`），这些设置不再生效
     pub fn removed_settings(&self) -> &[&'static str] {
         &self.removed_settings
+    }
+
+    /// 是否读到了非法的 `lastAccountCapacity` / `LAST_ACCOUNT_CAPACITY`（由启动流程统一告警一次）
+    pub(crate) fn invalid_last_account_capacity(&self) -> bool {
+        self.invalid_last_account_capacity
     }
 
     /// 获取配置文件路径（如果有）
@@ -391,6 +458,8 @@ impl Config {
     /// - `MODEL_CACHE_TTL_SECS`: /v1/models 动态列表缓存 TTL（秒）
     /// - `CLIENT_TOKEN_PASSTHROUGH`: 客户端 token 直通开关
     /// - `WRITE_CHUNKING_MAX_LINES`: 分块写入约束行数上限
+    /// - `WRAP_HISTORY_ON_ACCOUNT_SWITCH`: 换号续写时将历史转成文本开关
+    /// - `LAST_ACCOUNT_CAPACITY`: 上次完成账号记录上限（正整数，默认 10000）
     /// - `DUMP_KIRO_BODY`: Kiro 请求体落盘取证开关
     /// - `LOG_FILE`: 日志文件路径
     pub fn apply_env_overrides(&mut self) {
@@ -453,6 +522,27 @@ impl Config {
         {
             self.forward_suggestion_mode = b;
         }
+        if let Ok(v) = env::var("REFUSAL_GUARD")
+            && let Ok(mode) = v.parse()
+        {
+            self.refusal_guard = mode;
+        }
+        if let Ok(v) = env::var("WRAP_HISTORY_ON_ACCOUNT_SWITCH")
+            && let Ok(b) = v.parse::<bool>()
+        {
+            self.wrap_history_on_account_switch = b;
+        }
+        if let Ok(v) = env::var("LAST_ACCOUNT_CAPACITY") {
+            match v.parse::<usize>() {
+                Ok(cap) if is_valid_last_account_capacity(cap) => {
+                    self.last_account_capacity = cap;
+                }
+                _ => {
+                    self.last_account_capacity = default_last_account_capacity();
+                    self.invalid_last_account_capacity = true;
+                }
+            }
+        }
         if let Ok(v) = env::var("DUMP_KIRO_BODY")
             && let Ok(b) = v.parse::<bool>()
         {
@@ -511,13 +601,18 @@ const REMOVED_ENV_VARS: [&str; 7] = [
     "CACHE_SIMULATION_FINGERPRINT_MAX_BREAKPOINTS",
 ];
 
-/// config.json 中仍带着的废弃键
-fn removed_keys_in(content: &str) -> serde_json::Result<Vec<&'static str>> {
-    let value: serde_json::Value = serde_json::from_str(content)?;
-    Ok(REMOVED_KEYS
+/// config.json 值中仍带着的废弃键
+fn removed_keys_in_value(value: &serde_json::Value) -> Vec<&'static str> {
+    REMOVED_KEYS
         .into_iter()
         .filter(|key| value.get(key).is_some())
-        .collect())
+        .collect()
+}
+
+#[cfg(test)]
+fn removed_keys_in(content: &str) -> serde_json::Result<Vec<&'static str>> {
+    let value: serde_json::Value = serde_json::from_str(content)?;
+    Ok(removed_keys_in_value(&value))
 }
 
 #[cfg(test)]
@@ -779,5 +874,221 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
+    }
+
+    #[test]
+    fn wrap_history_config_roundtrip() {
+        let def = Config::default();
+        assert!(!def.wrap_history_on_account_switch);
+        assert_eq!(def.last_account_capacity, 10_000);
+        assert!(!def.invalid_last_account_capacity());
+
+        let empty: Config = serde_json::from_str("{}").unwrap();
+        assert!(!empty.wrap_history_on_account_switch);
+        assert_eq!(empty.last_account_capacity, 10_000);
+        assert!(!empty.invalid_last_account_capacity());
+
+        let custom: Config = serde_json::from_str(
+            r#"{"wrapHistoryOnAccountSwitch": true, "lastAccountCapacity": 2048}"#,
+        )
+        .unwrap();
+        assert!(custom.wrap_history_on_account_switch);
+        assert_eq!(custom.last_account_capacity, 2048);
+        let serialized = serde_json::to_string(&custom).unwrap();
+        assert!(serialized.contains(r#""wrapHistoryOnAccountSwitch":true"#));
+        assert!(serialized.contains(r#""lastAccountCapacity":2048"#));
+        let roundtrip: Config = serde_json::from_str(&serialized).unwrap();
+        assert!(roundtrip.wrap_history_on_account_switch);
+        assert_eq!(roundtrip.last_account_capacity, 2048);
+
+        let disabled: Config =
+            serde_json::from_str(r#"{"wrapHistoryOnAccountSwitch": false}"#).unwrap();
+        assert!(!disabled.wrap_history_on_account_switch);
+        assert_eq!(disabled.last_account_capacity, 10_000);
+
+        assert!(!is_valid_last_account_capacity(0));
+        assert!(is_valid_last_account_capacity(1));
+        assert!(is_valid_last_account_capacity(10_000));
+        assert!(!is_valid_last_account_capacity(usize::MAX));
+
+        // Config::load 启动校验：合法值保持，非法值回默认并置告警标记，不回写文件，不吞其他错误
+        let dir = std::env::temp_dir().join(format!("kiro-config-wrap-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let ok_path = dir.join("ok.json");
+        fs::write(&ok_path, r#"{"lastAccountCapacity": 512, "port": 9001}"#).unwrap();
+        let ok_cfg = Config::load(&ok_path).unwrap();
+        assert_eq!(ok_cfg.last_account_capacity, 512);
+        assert_eq!(ok_cfg.port, 9001);
+        assert!(!ok_cfg.invalid_last_account_capacity());
+
+        for (name, raw) in [
+            ("zero", r#"{"lastAccountCapacity": 0, "port": 9002}"#),
+            ("neg", r#"{"lastAccountCapacity": -1, "port": 9002}"#),
+            ("str", r#"{"lastAccountCapacity": "100", "port": 9002}"#),
+            ("float", r#"{"lastAccountCapacity": 10.5, "port": 9002}"#),
+            ("null", r#"{"lastAccountCapacity": null, "port": 9002}"#),
+            (
+                "overflow",
+                r#"{"lastAccountCapacity": 18446744073709551615, "port": 9002}"#,
+            ),
+        ] {
+            let p = dir.join(format!("{name}.json"));
+            fs::write(&p, raw).unwrap();
+            let cfg = Config::load(&p).unwrap();
+            assert_eq!(cfg.last_account_capacity, 10_000, "case {name}");
+            assert_eq!(cfg.port, 9002, "case {name}");
+            assert!(cfg.invalid_last_account_capacity(), "case {name}");
+            // 不回写配置文件
+            assert_eq!(fs::read_to_string(&p).unwrap(), raw, "case {name}");
+        }
+
+        // 语法错误与其他字段错误不得被吞掉
+        let bad_syntax = dir.join("bad-syntax.json");
+        fs::write(&bad_syntax, r#"{"lastAccountCapacity": 0, broken"#).unwrap();
+        assert!(Config::load(&bad_syntax).is_err());
+
+        let bad_other = dir.join("bad-other.json");
+        fs::write(
+            &bad_other,
+            r#"{"lastAccountCapacity": 0, "port": "not-a-number"}"#,
+        )
+        .unwrap();
+        assert!(Config::load(&bad_other).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wrap_history_env_override() {
+        const CHILD_MARKER: &str = "KIRO_WRAP_HISTORY_ENV_TEST_CHILD";
+        const FILE_MARKER: &str = "KIRO_WRAP_HISTORY_ENV_TEST_FILE";
+        if let Ok(case) = env::var(CHILD_MARKER) {
+            match case.as_str() {
+                "true" => {
+                    let mut config: Config = serde_json::from_str("{}").unwrap();
+                    config.apply_env_overrides();
+                    assert!(config.wrap_history_on_account_switch);
+                    assert_eq!(config.last_account_capacity, 10_000);
+                    assert!(!config.invalid_last_account_capacity());
+                }
+                "false" => {
+                    let mut config: Config =
+                        serde_json::from_str(r#"{"wrapHistoryOnAccountSwitch": true}"#).unwrap();
+                    config.apply_env_overrides();
+                    assert!(!config.wrap_history_on_account_switch);
+                }
+                "invalid_bool" => {
+                    let mut c_true: Config =
+                        serde_json::from_str(r#"{"wrapHistoryOnAccountSwitch": true}"#).unwrap();
+                    c_true.apply_env_overrides();
+                    assert!(c_true.wrap_history_on_account_switch);
+                    let mut c_false: Config = serde_json::from_str("{}").unwrap();
+                    c_false.apply_env_overrides();
+                    assert!(!c_false.wrap_history_on_account_switch);
+                }
+                "cap_valid" => {
+                    let mut config: Config =
+                        serde_json::from_str(r#"{"lastAccountCapacity": 500}"#).unwrap();
+                    config.apply_env_overrides();
+                    assert_eq!(config.last_account_capacity, 2048);
+                    assert!(!config.invalid_last_account_capacity());
+                }
+                "cap_invalid_env" => {
+                    let mut config: Config =
+                        serde_json::from_str(r#"{"lastAccountCapacity": 500}"#).unwrap();
+                    config.apply_env_overrides();
+                    assert_eq!(config.last_account_capacity, 10_000);
+                    assert!(config.invalid_last_account_capacity());
+                }
+                "cap_file_invalid_env_valid" => {
+                    let path = env::var(FILE_MARKER).unwrap();
+                    let mut config = Config::load(&path).unwrap();
+                    assert!(config.invalid_last_account_capacity());
+                    config.apply_env_overrides();
+                    assert_eq!(config.last_account_capacity, 4096);
+                    assert!(config.invalid_last_account_capacity());
+                }
+                "cap_both_invalid" => {
+                    let path = env::var(FILE_MARKER).unwrap();
+                    let mut config = Config::load(&path).unwrap();
+                    assert!(config.invalid_last_account_capacity());
+                    config.apply_env_overrides();
+                    assert_eq!(config.last_account_capacity, 10_000);
+                    assert!(config.invalid_last_account_capacity());
+                }
+                other => panic!("unexpected test case: {other}"),
+            }
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("kiro-config-env-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let invalid_file = dir.join("invalid-cap.json");
+        fs::write(&invalid_file, r#"{"lastAccountCapacity": 0}"#).unwrap();
+
+        let cases: Vec<(&str, Vec<(&str, String)>)> = vec![
+            (
+                "true",
+                vec![("WRAP_HISTORY_ON_ACCOUNT_SWITCH", "true".to_string())],
+            ),
+            (
+                "false",
+                vec![("WRAP_HISTORY_ON_ACCOUNT_SWITCH", "false".to_string())],
+            ),
+            (
+                "invalid_bool",
+                vec![("WRAP_HISTORY_ON_ACCOUNT_SWITCH", "yes".to_string())],
+            ),
+            (
+                "cap_valid",
+                vec![("LAST_ACCOUNT_CAPACITY", "2048".to_string())],
+            ),
+            (
+                "cap_invalid_env",
+                vec![("LAST_ACCOUNT_CAPACITY", "0".to_string())],
+            ),
+            (
+                "cap_invalid_env",
+                vec![("LAST_ACCOUNT_CAPACITY", "not-a-number".to_string())],
+            ),
+            (
+                "cap_invalid_env",
+                vec![("LAST_ACCOUNT_CAPACITY", usize::MAX.to_string())],
+            ),
+            (
+                "cap_file_invalid_env_valid",
+                vec![
+                    (FILE_MARKER, invalid_file.display().to_string()),
+                    ("LAST_ACCOUNT_CAPACITY", "4096".to_string()),
+                ],
+            ),
+            (
+                "cap_both_invalid",
+                vec![
+                    (FILE_MARKER, invalid_file.display().to_string()),
+                    ("LAST_ACCOUNT_CAPACITY", "bad".to_string()),
+                ],
+            ),
+        ];
+
+        for (case, envs) in cases {
+            let mut cmd = std::process::Command::new(env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "model::config::tests::wrap_history_env_override",
+                "--test-threads=1",
+            ])
+            .env_remove("WRAP_HISTORY_ON_ACCOUNT_SWITCH")
+            .env_remove("LAST_ACCOUNT_CAPACITY")
+            .env(CHILD_MARKER, case);
+            for (k, v) in envs {
+                cmd.env(k, v);
+            }
+            let status = cmd.status().unwrap();
+            assert!(status.success(), "env override case {case} failed");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

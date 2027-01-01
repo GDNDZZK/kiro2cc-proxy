@@ -121,6 +121,12 @@ async fn main() {
             setting
         );
     }
+    if config.invalid_last_account_capacity() {
+        tracing::warn!(
+            capacity = config.last_account_capacity,
+            "lastAccountCapacity / LAST_ACCOUNT_CAPACITY 配置无效（须为正整数且不溢出），已回退使用当前生效容量"
+        );
+    }
 
     // 客户端 token 直通开关（true 时 usage 字段 1:1 上报，见 Issue #44）
     anthropic::set_client_token_passthrough(config.client_token_passthrough);
@@ -249,6 +255,12 @@ async fn main() {
         .with_throttle_log_store(throttle_log_store.clone())
         .with_failure_log_store(failure_log_store.clone());
     let affinity = kiro_provider.affinity();
+    affinity
+        .init_completion_ring(
+            throttle_data_dir.join("last-account.bin"),
+            config.last_account_capacity,
+        )
+        .await;
     log_upstream_api(config.upstream_api);
 
     // 初始化 count_tokens 配置
@@ -295,6 +307,15 @@ async fn main() {
     } else {
         (None, None)
     };
+
+    anthropic::refusal_guard::set_refusal_guard_mode(config.refusal_guard);
+    anthropic::refusal_audit::init(
+        std::path::Path::new(&config_path)
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("refusal-audit"),
+        config.refusal_audit_limit,
+    );
 
     // Suggestion Mode 放行开关：anthropic AppState 与 AdminState 共享同一 Arc 实例，
     // Admin API（PUT /api/admin/config/suggestion-mode）修改后即时生效

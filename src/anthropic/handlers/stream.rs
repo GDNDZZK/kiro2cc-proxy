@@ -57,6 +57,8 @@ pub(crate) async fn handle_stream_request(
     api_format: crate::model::usage::ApiFormat,
     // 该 API Key 的在途请求计数：随 SSE 流存活；上游在宽限期内报错时随本函数返回释放
     api_key_in_flight: Option<crate::model::rpm::InFlightGuard>,
+    // 拒答时登记本会话（拦截关闭时为 None）
+    refusal_ticket: Option<crate::anthropic::refusal_guard::SessionTicket>,
 ) -> Response {
     // 计时起点：发起上游请求之前（与 nonstream.rs 口径一致，对齐 codex2cc 的 TTFT 实现），
     // 首字/耗时均包含上游建连与故障转移耗时；ctx 计时统一用 std Instant，与 tokio 时间源无关
@@ -112,6 +114,7 @@ pub(crate) async fn handle_stream_request(
                 &signature_repair,
             ))
             .with_api_format(api_format)
+            .with_refusal_ticket(refusal_ticket)
             .with_upstream_feedback(crate::kiro::provider::UpstreamFeedback::new(
                 std::sync::Arc::clone(&provider),
                 route,

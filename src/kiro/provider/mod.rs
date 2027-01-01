@@ -12,6 +12,7 @@ mod api;
 mod core;
 mod errors;
 mod headers;
+mod history_wrap;
 mod retry;
 
 #[cfg(test)]

@@ -451,6 +451,259 @@ fn persist_suggestion_mode(config_path: &std::path::Path, enabled: bool) -> anyh
     })
 }
 
+/// GET /api/admin/config/refusal-guard
+/// 获取拒答会话拦截模式
+pub async fn get_refusal_guard() -> impl IntoResponse {
+    Json(super::types::RefusalGuardConfig {
+        mode: crate::anthropic::refusal_guard::refusal_guard_mode(),
+    })
+}
+
+/// PUT /api/admin/config/refusal-guard
+/// 设置拒答会话拦截模式（运行时热切换并持久化到 config.json）
+pub async fn set_refusal_guard(
+    State(state): State<AdminState>,
+    Json(payload): Json<super::types::RefusalGuardConfig>,
+) -> impl IntoResponse {
+    let persist_lock = state.persist_lock.clone();
+    let config_path = state.config_path.clone();
+    let mode = payload.mode;
+    let result = tokio::task::spawn_blocking(move || {
+        // 热更新在锁内执行，保证内存与磁盘写入顺序一致（见 set_suggestion_mode 注释）
+        let _guard = persist_lock.lock();
+        crate::anthropic::refusal_guard::set_refusal_guard_mode(mode);
+        if let Some(ref cfg_path) = config_path
+            && let Err(e) = persist_config_field(cfg_path, |json| {
+                json["refusalGuard"] = serde_json::json!(mode);
+            })
+        {
+            tracing::error!("持久化拒答拦截模式失败: {}", e);
+            return Err(super::types::AdminErrorResponse::internal_error(
+                "持久化失败，但运行时已生效",
+            ));
+        }
+        Ok(())
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => Json(SuccessResponse::new("拒答拦截设置已保存")).into_response(),
+        Ok(Err(error)) => {
+            (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "更新拒答拦截模式后台任务异常");
+            let error = AdminErrorResponse::internal_error("保存拒答拦截设置失败");
+            (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()
+        }
+    }
+}
+
+/// GET /api/admin/config/wrap-history-on-account-switch
+/// 获取换号时将历史转成文本的开关、记录上限与当前去重会话数
+pub async fn get_wrap_history(State(state): State<AdminState>) -> impl IntoResponse {
+    let Some(affinity) = &state.affinity else {
+        let error = AdminErrorResponse::internal_error("会话亲和状态未初始化");
+        return (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response();
+    };
+    let (capacity, entry_count) = affinity.completion_status();
+    Json(super::types::WrapHistoryResponse {
+        enabled: affinity.wrap_history_on_account_switch(),
+        capacity,
+        entry_count,
+    })
+    .into_response()
+}
+
+/// 串行化换号历史设置更新：先 `.await` 调容（不持 `persist_lock`），再进 `spawn_blocking` 持久化配置（不碰 `disk`），
+/// 彻底消除 `persist_lock` 与 `disk` 跨池互相等待的饥饿死锁风险
+static WRAP_HISTORY_UPDATE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// PUT /api/admin/config/wrap-history-on-account-switch
+/// 开关换号历史包裹和/或热调整上次完成账号记录上限，并持久化到 config.json
+pub async fn set_wrap_history(
+    State(state): State<AdminState>,
+    payload: Result<
+        Json<super::types::SetWrapHistoryRequest>,
+        axum::extract::rejection::JsonRejection,
+    >,
+) -> impl IntoResponse {
+    let Some(affinity) = state.affinity.clone() else {
+        let error = AdminErrorResponse::internal_error("会话亲和状态未初始化");
+        return (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response();
+    };
+    let payload = match payload {
+        Ok(Json(p)) => p,
+        Err(_) => {
+            let error = AdminErrorResponse::invalid_request("请求体格式无效");
+            return (axum::http::StatusCode::BAD_REQUEST, Json(error)).into_response();
+        }
+    };
+    if payload.enabled.is_none() && payload.capacity.is_none() {
+        let error = AdminErrorResponse::invalid_request("至少需指定 enabled 或 capacity");
+        return (axum::http::StatusCode::BAD_REQUEST, Json(error)).into_response();
+    }
+    if let Some(cap) = payload.capacity
+        && !crate::model::config::is_valid_last_account_capacity(cap)
+    {
+        let error = AdminErrorResponse::invalid_request("capacity 须为有效正整数");
+        return (axum::http::StatusCode::BAD_REQUEST, Json(error)).into_response();
+    }
+
+    let _update_guard = WRAP_HISTORY_UPDATE_LOCK.lock().await;
+    let config_path = state.config_path.clone();
+
+    // 第一阶段：如需调容，先异步调容（不持有 persist_lock）
+    if let Some(cap) = payload.capacity {
+        let (current_cap, _) = affinity.completion_status();
+        if cap != current_cap {
+            let ring_path = if cap < current_cap {
+                let Some(ref cfg_path) = config_path else {
+                    let error =
+                        AdminErrorResponse::internal_error("无法定位 last-account.bin 路径");
+                    return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(error))
+                        .into_response();
+                };
+                let parent = cfg_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("."));
+                parent.join("last-account.bin")
+            } else {
+                config_path
+                    .as_deref()
+                    .and_then(|p| p.parent())
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("."))
+                    .join("last-account.bin")
+            };
+            if let Err(err) = affinity.resize_completion_ring(ring_path, cap).await {
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    let error = AdminErrorResponse::new("conflict", "记录表正在并发更新，请重试");
+                    return (axum::http::StatusCode::CONFLICT, Json(error)).into_response();
+                }
+                tracing::error!(error = %err, "调整 last-account.bin 容量失败");
+                let error = AdminErrorResponse::internal_error("调整上次完成账号记录上限失败");
+                return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(error))
+                    .into_response();
+            }
+        }
+    }
+
+    // 第二阶段：调容成功后进入 spawn_blocking，持 persist_lock 更新开关并持久化 config.json（不碰 disk 锁）
+    let persist_lock = state.persist_lock.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let _guard = persist_lock.lock();
+        if let Some(enabled) = payload.enabled {
+            affinity.set_wrap_history_on_account_switch(enabled);
+        }
+        let Some(ref cfg_path) = config_path else {
+            tracing::error!("持久化换号历史设置失败: config_path 未配置");
+            return Err((
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                AdminErrorResponse::internal_error("持久化失败，但运行时已生效"),
+            ));
+        };
+        let res = persist_config_field(cfg_path, |json| {
+            if let Some(enabled) = payload.enabled {
+                json["wrapHistoryOnAccountSwitch"] = serde_json::Value::Bool(enabled);
+            }
+            if let Some(cap) = payload.capacity {
+                json["lastAccountCapacity"] = serde_json::json!(cap);
+            }
+        });
+        if let Err(e) = res {
+            tracing::error!("持久化换号历史设置失败: {}", e);
+            return Err((
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                AdminErrorResponse::internal_error("持久化失败，但运行时已生效"),
+            ));
+        }
+        Ok(())
+    })
+    .await;
+
+    match result {
+        Ok(Ok(())) => Json(SuccessResponse::new("换号历史设置已保存")).into_response(),
+        Ok(Err((status, error))) => (status, Json(error)).into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "更新换号历史设置后台任务异常");
+            let error = AdminErrorResponse::internal_error("保存换号历史设置失败");
+            (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()
+        }
+    }
+}
+
+/// GET /api/admin/refusals
+/// 拒答审计记录（新 → 旧，不含请求原文）
+pub async fn get_refusals() -> impl IntoResponse {
+    Json(serde_json::json!({
+        "limit": crate::anthropic::refusal_audit::limit(),
+        "entries": crate::anthropic::refusal_audit::list(),
+    }))
+}
+
+/// GET /api/admin/refusals/{id}
+/// 单条记录与客户端请求原文
+pub async fn get_refusal(
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> impl IntoResponse {
+    match tokio::task::spawn_blocking(move || crate::anthropic::refusal_audit::detail(&id)).await {
+        Ok(Ok(Some((entry, request)))) => {
+            Json(serde_json::json!({ "entry": entry, "request": request })).into_response()
+        }
+        Ok(Ok(None)) => axum::http::StatusCode::NOT_FOUND.into_response(),
+        Ok(Err(e)) => {
+            tracing::error!("读取拒答审计请求原文失败: {}", e);
+            let error = AdminErrorResponse::internal_error("读取拒答记录详情失败");
+            (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "读取拒答审计详情后台任务异常");
+            let error = AdminErrorResponse::internal_error("读取拒答记录详情失败");
+            (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()
+        }
+    }
+}
+
+/// PUT /api/admin/config/refusal-audit
+/// 设置拒答审计保留条数（超出部分立即删除）
+pub async fn set_refusal_audit(
+    State(state): State<AdminState>,
+    Json(payload): Json<super::types::RefusalAuditConfig>,
+) -> impl IntoResponse {
+    let persist_lock = state.persist_lock.clone();
+    let config_path = state.config_path.clone();
+    let limit = payload.limit;
+    let result = tokio::task::spawn_blocking(move || {
+        let _guard = persist_lock.lock();
+        crate::anthropic::refusal_audit::set_limit(limit);
+        if let Some(ref cfg_path) = config_path
+            && let Err(e) = persist_config_field(cfg_path, |json| {
+                json["refusalAuditLimit"] = serde_json::json!(limit);
+            })
+        {
+            tracing::error!("持久化拒答审计保留条数失败: {}", e);
+            return Err(super::types::AdminErrorResponse::internal_error(
+                "持久化失败，但运行时已生效",
+            ));
+        }
+        Ok(())
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => Json(SuccessResponse::new("保留条数已保存")).into_response(),
+        Ok(Err(error)) => {
+            (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "更新拒答审计保留条数后台任务异常");
+            let error = AdminErrorResponse::internal_error("保存保留条数失败");
+            (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()
+        }
+    }
+}
+
 /// GET /api/admin/config/debug-logs
 /// 获取 DEBUG 日志开关
 pub async fn get_debug_logs() -> impl IntoResponse {
@@ -1073,6 +1326,341 @@ mod tests {
         let status = state.service.get_all_credentials();
         assert!(!status.hammer_mode.enabled);
         assert_eq!(status.hammer_mode.switch_after_secs, 25);
+    }
+
+    fn make_wrap_history_admin_state(
+        affinity: Option<std::sync::Arc<crate::kiro::affinity::Affinity>>,
+        config_path: Option<std::path::PathBuf>,
+    ) -> AdminState {
+        let tm = std::sync::Arc::new(
+            crate::kiro::token_manager::MultiTokenManager::new(
+                crate::model::config::Config::default(),
+                vec![],
+                None,
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        let service = super::super::service::AdminService::new(tm);
+        let mut state = AdminState::new(
+            std::sync::Arc::new(parking_lot::RwLock::new("secret".to_string())),
+            service,
+        );
+        if let Some(aff) = affinity {
+            state = state.with_affinity(aff);
+        }
+        if let Some(path) = config_path {
+            state = state.with_config_path(path);
+        }
+        state
+    }
+
+    async fn response_json(resp: axum::response::Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn wrap_history_admin_roundtrip() {
+        // 未注入 affinity：GET / PUT 均返回 503
+        let no_aff_state = make_wrap_history_admin_state(None, None);
+        let resp = get_wrap_history(State(no_aff_state.clone()))
+            .await
+            .into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        let resp = set_wrap_history(
+            State(no_aff_state),
+            Ok(Json(super::super::types::SetWrapHistoryRequest {
+                enabled: Some(true),
+                capacity: None,
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+
+        let dir = temp_config_dir("wrap-roundtrip");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        std::fs::write(&cfg_path, r#"{"host":"127.0.0.1","port":8080}"#).unwrap();
+        let ring_path = dir.join("last-account.bin");
+        let affinity = std::sync::Arc::new(crate::kiro::affinity::Affinity::new());
+        affinity.init_completion_ring(ring_path, 16).await;
+        let state = make_wrap_history_admin_state(Some(affinity.clone()), Some(cfg_path.clone()));
+
+        // GET 默认值
+        let resp = get_wrap_history(State(state.clone())).await.into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let body = response_json(resp).await;
+        assert_eq!(body["enabled"], false);
+        assert_eq!(body["capacity"], 16);
+        assert_eq!(body["entryCount"], 0);
+
+        // 校验失败：两项均未提供 / 非法容量 / JSON 解码失败 -> 400
+        let resp = set_wrap_history(
+            State(state.clone()),
+            Ok(Json(super::super::types::SetWrapHistoryRequest {
+                enabled: None,
+                capacity: None,
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+
+        for invalid_cap in [0usize, usize::MAX] {
+            let resp = set_wrap_history(
+                State(state.clone()),
+                Ok(Json(super::super::types::SetWrapHistoryRequest {
+                    enabled: Some(true),
+                    capacity: Some(invalid_cap),
+                })),
+            )
+            .await
+            .into_response();
+            assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+            // 参数校验失败不得改一半（enabled 仍为 false）
+            assert!(!affinity.wrap_history_on_account_switch());
+        }
+
+        let bad_req = axum::http::Request::builder()
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(r#"{"capacity":"oops"}"#))
+            .unwrap();
+        let rejected = <Json<super::super::types::SetWrapHistoryRequest> as axum::extract::FromRequest<()>>::from_request(bad_req, &()).await;
+        assert!(rejected.is_err());
+        let resp = set_wrap_history(State(state.clone()), rejected)
+            .await
+            .into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+
+        // 单独开开关
+        let resp = set_wrap_history(
+            State(state.clone()),
+            Ok(Json(super::super::types::SetWrapHistoryRequest {
+                enabled: Some(true),
+                capacity: None,
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(json["wrapHistoryOnAccountSwitch"], true);
+        assert!(json.get("lastAccountCapacity").is_none());
+        assert_eq!(json["host"], "127.0.0.1");
+        assert_eq!(json["port"], 8080);
+
+        // 单独调大容量
+        let resp = set_wrap_history(
+            State(state.clone()),
+            Ok(Json(super::super::types::SetWrapHistoryRequest {
+                enabled: None,
+                capacity: Some(32),
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let resp = get_wrap_history(State(state.clone())).await.into_response();
+        let body = response_json(resp).await;
+        assert_eq!(body["enabled"], true);
+        assert_eq!(body["capacity"], 32);
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(json["wrapHistoryOnAccountSwitch"], true);
+        assert_eq!(json["lastAccountCapacity"], 32);
+
+        // 同时更新开关和容量
+        let resp = set_wrap_history(
+            State(state.clone()),
+            Ok(Json(super::super::types::SetWrapHistoryRequest {
+                enabled: Some(false),
+                capacity: Some(12),
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let resp = get_wrap_history(State(state.clone())).await.into_response();
+        let body = response_json(resp).await;
+        assert_eq!(body["enabled"], false);
+        assert_eq!(body["capacity"], 12);
+        let reloaded = crate::model::config::Config::load(&cfg_path).unwrap();
+        assert!(!reloaded.wrap_history_on_account_switch);
+        assert_eq!(reloaded.last_account_capacity, 12);
+        assert_eq!(reloaded.port, 8080);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn wrap_history_admin_resize() {
+        let dir = temp_config_dir("wrap-resize");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        std::fs::write(&cfg_path, r#"{"host":"127.0.0.1","port":8080}"#).unwrap();
+        let ring_path = dir.join("last-account.bin");
+        let affinity = std::sync::Arc::new(crate::kiro::affinity::Affinity::new());
+        affinity.init_completion_ring(ring_path.clone(), 5).await;
+
+        // 写入 4 条不同会话记录（含 1 个重复会话换号，共 5 条物理记录、4 个去重会话）
+        let convs: Vec<String> = (0..4).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+        for (idx, c) in convs.iter().enumerate() {
+            affinity.on_completed(
+                &crate::kiro::affinity::RouteKeys {
+                    conversation: c.clone(),
+                    prefix_family: None,
+                },
+                idx as u64 + 1,
+            );
+        }
+        // 让 convs[0] 换号，变成最新记录
+        affinity.on_completed(
+            &crate::kiro::affinity::RouteKeys {
+                conversation: convs[0].clone(),
+                prefix_family: None,
+            },
+            99,
+        );
+        let state = make_wrap_history_admin_state(Some(affinity.clone()), Some(cfg_path.clone()));
+
+        let resp = get_wrap_history(State(state.clone())).await.into_response();
+        let body = response_json(resp).await;
+        assert_eq!(body["capacity"], 5);
+        assert_eq!(body["entryCount"], 4);
+
+        // 缩容被同名目录阻断：返回 500，不改开关、不改内存容量、不写配置
+        let blocker = dir.join("last-account.bin.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        let resp = set_wrap_history(
+            State(state.clone()),
+            Ok(Json(super::super::types::SetWrapHistoryRequest {
+                enabled: Some(true),
+                capacity: Some(2),
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!affinity.wrap_history_on_account_switch());
+        assert_eq!(affinity.completion_status(), (5, 4));
+        let cfg_raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert!(cfg_raw.get("wrapHistoryOnAccountSwitch").is_none());
+        assert!(cfg_raw.get("lastAccountCapacity").is_none());
+        std::fs::remove_dir(&blocker).unwrap();
+
+        // 解除阻断后缩容到 2：仅保留最新 2 条记录（convs[3] 和 convs[0]=99）
+        let resp = set_wrap_history(
+            State(state.clone()),
+            Ok(Json(super::super::types::SetWrapHistoryRequest {
+                enabled: Some(true),
+                capacity: Some(2),
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let resp = get_wrap_history(State(state.clone())).await.into_response();
+        let body = response_json(resp).await;
+        assert_eq!(body["enabled"], true);
+        assert_eq!(body["capacity"], 2);
+        assert_eq!(body["entryCount"], 2);
+        assert_eq!(affinity.last_completed_account(&convs[0]), Some(99));
+        assert_eq!(affinity.last_completed_account(&convs[3]), Some(4));
+        assert_eq!(affinity.last_completed_account(&convs[1]), None);
+        assert_eq!(affinity.last_completed_account(&convs[2]), None);
+        assert_eq!(std::fs::metadata(&ring_path).unwrap().len(), 64);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn wrap_history_persist_failure() {
+        let dir = temp_config_dir("wrap-persist-fail");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        // 配置文件初始缺失，但环形文件已初始化在同目录
+        let ring_path = dir.join("last-account.bin");
+        let affinity = std::sync::Arc::new(crate::kiro::affinity::Affinity::new());
+        affinity.init_completion_ring(ring_path.clone(), 8).await;
+        for idx in 0..5u64 {
+            affinity.on_completed(
+                &crate::kiro::affinity::RouteKeys {
+                    conversation: uuid::Uuid::new_v4().to_string(),
+                    prefix_family: None,
+                },
+                idx + 1,
+            );
+        }
+        let state = make_wrap_history_admin_state(Some(affinity.clone()), Some(cfg_path.clone()));
+
+        // 整理成功但 config.json 缺失：返回 500 提示运行时已生效，GET 已反映新值
+        let resp = set_wrap_history(
+            State(state.clone()),
+            Ok(Json(super::super::types::SetWrapHistoryRequest {
+                enabled: Some(true),
+                capacity: Some(3),
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        let err_body = response_json(resp).await;
+        assert_eq!(err_body["error"]["message"], "持久化失败，但运行时已生效");
+        assert_eq!(std::fs::metadata(&ring_path).unwrap().len(), 96);
+
+        let resp = get_wrap_history(State(state.clone())).await.into_response();
+        let body = response_json(resp).await;
+        assert_eq!(body["enabled"], true);
+        assert_eq!(body["capacity"], 3);
+        assert_eq!(body["entryCount"], 3);
+
+        // 恢复配置文件后重提相同值：不重复整理文件，直接补写 config.json 成功
+        std::fs::write(&cfg_path, r#"{"host":"127.0.0.1"}"#).unwrap();
+        let ring_bytes = std::fs::read(&ring_path).unwrap();
+        let resp = set_wrap_history(
+            State(state.clone()),
+            Ok(Json(super::super::types::SetWrapHistoryRequest {
+                enabled: Some(true),
+                capacity: Some(3),
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(std::fs::read(&ring_path).unwrap(), ring_bytes);
+        let cfg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(cfg["wrapHistoryOnAccountSwitch"], true);
+        assert_eq!(cfg["lastAccountCapacity"], 3);
+        assert_eq!(cfg["host"], "127.0.0.1");
+
+        // config_path 为 None 时：更新运行时状态后返回 500，不得假报 200 已保存
+        let no_cfg_state = make_wrap_history_admin_state(Some(affinity.clone()), None);
+        let resp = set_wrap_history(
+            State(no_cfg_state),
+            Ok(Json(super::super::types::SetWrapHistoryRequest {
+                enabled: Some(false),
+                capacity: None,
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        let err_body = response_json(resp).await;
+        assert_eq!(err_body["error"]["message"], "持久化失败，但运行时已生效");
+        assert!(!affinity.wrap_history_on_account_switch());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
 

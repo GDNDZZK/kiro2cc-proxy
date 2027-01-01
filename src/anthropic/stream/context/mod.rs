@@ -110,6 +110,8 @@ pub struct StreamContext {
     pub(crate) termination: super::UpstreamTermination,
     /// 上游结果回报（限流帧、拒答、异常结束、正常完成），由 handler 注入；None = 不回报（测试）
     upstream_feedback: Option<crate::kiro::provider::UpstreamFeedback>,
+    /// 上游拒答时登记本会话（见 `refusal_guard`）
+    refusal_ticket: Option<crate::anthropic::refusal_guard::SessionTicket>,
     /// 限流帧已回报过
     throttle_reported: bool,
 }
@@ -164,6 +166,7 @@ impl StreamContext {
             request_started_at: None,
             first_token_at: None,
             upstream_feedback: None,
+            refusal_ticket: None,
             throttle_reported: false,
             termination: Default::default(),
         }
@@ -239,6 +242,15 @@ impl StreamContext {
         self
     }
 
+    /// 设置拒答登记用的会话指纹
+    pub(crate) fn with_refusal_ticket(
+        mut self,
+        ticket: Option<crate::anthropic::refusal_guard::SessionTicket>,
+    ) -> Self {
+        self.refusal_ticket = ticket;
+        self
+    }
+
     /// 设置上游结果的回报对象（限流帧、拒答、异常结束、正常完成）
     pub fn with_upstream_feedback(
         mut self,
@@ -288,6 +300,10 @@ impl StreamContext {
                 (self.render_outbound(events), outcome)
             }
         };
+        if let (ResponseOutcome::Refused(message), Some(ticket)) = (&outcome, &self.refusal_ticket)
+        {
+            ticket.record(message, self.credential_id.unwrap_or_default());
+        }
         if let Some(feedback) = &self.upstream_feedback {
             outcome.report(feedback);
         }

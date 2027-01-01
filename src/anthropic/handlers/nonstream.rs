@@ -197,6 +197,8 @@ pub(crate) async fn handle_non_stream_request(
     history_reasoning_replay: crate::anthropic::converter::HistoryReasoningReplay,
     // 客户端请求所用的 API 格式（随 usage 记录入库）
     api_format: crate::model::usage::ApiFormat,
+    // 拒答时登记本会话（拦截关闭时为 None）
+    refusal_ticket: Option<crate::anthropic::refusal_guard::SessionTicket>,
 ) -> Response {
     // 总耗时起点：进入 handler 即计时（到 record 落库前，口径见 proposal）
     let request_started_at = std::time::Instant::now();
@@ -356,6 +358,9 @@ pub(crate) async fn handle_non_stream_request(
     let empty = text_content.is_empty() && !has_tool_use && native_thinking_blocks.is_empty();
     let oversized_context = input_tokens >= empty_response_oversized_threshold(model);
     let failed = ResponseOutcome::before_content(&termination, empty, oversized_context);
+    if let (Some(ResponseOutcome::Refused(message)), Some(ticket)) = (&failed, &refusal_ticket) {
+        ticket.record(message, credential_id);
+    }
 
     // 确定 stop_reason：tool_use 优先级最高，存在工具调用时无条件覆盖
     // max_tokens / model_context_window_exceeded（这些是下一轮才该报告的状态，

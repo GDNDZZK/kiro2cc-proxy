@@ -21,6 +21,10 @@ import {
   setThinkingAsText,
   getDumpKiroBody,
   setDumpKiroBody,
+  getRefusalGuard,
+  setRefusalGuard,
+  getWrapHistoryOnAccountSwitch,
+  setWrapHistoryOnAccountSwitch,
   getDebugLogs,
   setDebugLogs,
   getRuntimeConfig,
@@ -310,6 +314,38 @@ export function useSetDumpKiroBody() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['dumpKiroBody'] })
     },
+  })
+}
+
+export function useRefusalGuard() {
+  return useQuery({
+    queryKey: ['refusalGuard'],
+    queryFn: getRefusalGuard,
+  })
+}
+
+export function useSetRefusalGuard() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: setRefusalGuard,
+    // 后端先热切换再持久化：持久化失败会返回 500 但运行时已变，所以成败都要重新取真实状态
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ['refusalGuard'] }),
+  })
+}
+
+export function useWrapHistoryOnAccountSwitch() {
+  return useQuery({
+    queryKey: ['wrapHistoryOnAccountSwitch'],
+    queryFn: getWrapHistoryOnAccountSwitch,
+  })
+}
+
+export function useSetWrapHistoryOnAccountSwitch() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: setWrapHistoryOnAccountSwitch,
+    // 后端先热更新再持久化：持久化失败会返回 500 但运行时已变，所以成败都要重新取真实状态
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ['wrapHistoryOnAccountSwitch'] }),
   })
 }
 

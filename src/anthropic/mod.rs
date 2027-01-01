@@ -26,6 +26,8 @@
 pub(crate) mod converter;
 pub(crate) mod handlers;
 pub mod middleware;
+pub mod refusal_audit;
+pub mod refusal_guard;
 pub(crate) mod request_body;
 mod router;
 mod stream;

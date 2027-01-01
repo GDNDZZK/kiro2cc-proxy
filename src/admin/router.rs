@@ -19,12 +19,13 @@ use super::{
     handlers::{
         add_credential, delete_credential, get_all_credentials, get_auth_keys,
         get_client_token_passthrough, get_credential_balance, get_debug_logs, get_dump_kiro_body,
-        get_geo_batch, get_load_balancing_mode, get_runtime_config, get_suggestion_mode,
-        get_thinking_as_text, reset_credential_state, reset_failure_count, set_auth_keys,
-        set_client_token_passthrough, set_credential_disabled, set_credential_priority,
-        set_debug_logs, set_dump_kiro_body, set_hammer_mode, set_ignore_health,
-        set_load_balancing_mode, set_runtime_config, set_suggestion_mode, set_thinking_as_text,
-        update_credential,
+        get_geo_batch, get_load_balancing_mode, get_refusal, get_refusal_guard, get_refusals,
+        get_runtime_config, get_suggestion_mode, get_thinking_as_text, get_wrap_history,
+        reset_credential_state, reset_failure_count, set_auth_keys, set_client_token_passthrough,
+        set_credential_disabled, set_credential_priority, set_debug_logs, set_dump_kiro_body,
+        set_hammer_mode, set_ignore_health, set_load_balancing_mode, set_refusal_audit,
+        set_refusal_guard, set_runtime_config, set_suggestion_mode, set_thinking_as_text,
+        set_wrap_history, update_credential,
     },
     log_handler::{download_logs, snapshot_logs, stream_logs},
     middleware::{AdminState, admin_auth_middleware},
@@ -95,6 +96,20 @@ pub fn create_admin_router(state: AdminState) -> Router {
         .route(
             "/config/dump-kiro-body",
             get(get_dump_kiro_body).put(set_dump_kiro_body),
+        )
+        .route(
+            "/config/refusal-guard",
+            get(get_refusal_guard).put(set_refusal_guard),
+        )
+        .route(
+            "/config/wrap-history-on-account-switch",
+            get(get_wrap_history).put(set_wrap_history),
+        )
+        .route("/refusals", get(get_refusals))
+        .route("/refusals/{id}", get(get_refusal))
+        .route(
+            "/config/refusal-audit",
+            axum::routing::put(set_refusal_audit),
         )
         .route(
             "/config/debug-logs",

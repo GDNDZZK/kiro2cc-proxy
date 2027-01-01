@@ -173,6 +173,25 @@ pub(crate) async fn post_messages_as(
         }
     };
 
+    // 会话此前被拒答且历史里仍带着被拒内容：本地应答，不发往上游
+    let refusal_ticket = crate::anthropic::refusal_guard::SessionTicket::new(
+        &conversion_result.conversation_state.conversation_id,
+        payload.metadata.as_ref(),
+        identity.as_ref().map(|ext| ext.0.id),
+        &payload.messages,
+        &payload.model,
+        &body,
+    );
+    if let Some(resp) = refusal_ticket.as_ref().and_then(|t| {
+        t.intercept(
+            &payload.model,
+            payload.stream,
+            conversion_result.is_compact_request,
+        )
+    }) {
+        return resp;
+    }
+
     // 是否为 Claude Code /compact 压缩请求（决定上游超时：普通 180s / 压缩 1000s）
     let is_compact_request = conversion_result.is_compact_request;
     // 实际发往上游的 effort 与 thinking 预算（随 usage 记录入库）
@@ -205,7 +224,8 @@ pub(crate) async fn post_messages_as(
 
     // 请求体可能包含 API Key 与敏感上下文，禁止整包入日志（cr-result C3）
 
-    // 临时取证：dump_kiro_body 配置或 KIRO_DUMP_BODY=1 时把最终发往 Kiro 的 body 写入独立文件（定位后关闭）。
+    // 临时取证：dump_kiro_body 配置或 KIRO_DUMP_BODY=1 时将请求体写入独立文件（定位后关闭）。
+    // 注意：此处记录的是协议转换后、换号历史包裹前的请求体（不含 provider 层按账号改写的 profileArn 与换号包裹文本）。
     // dump 涉及目录扫描/排序/删除等同步磁盘 IO，整体挪入 spawn_blocking，不阻塞请求关键路径；
     // 仅在本函数调用一次（provider 层故障转移重试不会重复触发），重试不会产生重复文件
     if kiro_body_dump_enabled() || std::env::var_os("KIRO_DUMP_BODY").is_some_and(|v| v == "1") {
@@ -301,6 +321,7 @@ pub(crate) async fn post_messages_as(
             history_reasoning_replay,
             api_format,
             api_key_in_flight,
+            refusal_ticket,
         )
         .await
     } else {
@@ -323,6 +344,7 @@ pub(crate) async fn post_messages_as(
             history_thinking_loss,
             history_reasoning_replay,
             api_format,
+            refusal_ticket,
         )
         .await
     }
@@ -349,6 +371,7 @@ pub fn kiro_body_dump_enabled() -> bool {
     KIRO_BODY_DUMP_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// 落盘协议转换后、换号历史包裹前的 Kiro 请求体（用于排障取证）
 fn dump_kiro_request_body(request_body: &str) {
     use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};

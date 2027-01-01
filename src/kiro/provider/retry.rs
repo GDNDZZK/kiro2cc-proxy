@@ -13,6 +13,7 @@ use crate::model::throttle_log::ThrottleContext;
 use super::SignatureRepair;
 use super::core::{KiroProvider, MAX_RETRIES_PER_CREDENTIAL, MAX_TOTAL_RETRIES};
 use super::errors::{LOCAL_LIMIT_QUEUE, UpstreamRejected};
+use super::history_wrap::{WRAP_ERROR_MSG, WrappedRequest, wrap_history};
 
 /// 一次请求内逐个删除坏签名的上限；仍被拒则删除全部历史推理
 ///
@@ -80,6 +81,16 @@ impl SignatureRepairState {
         }
         self.outcome
     }
+
+    /// 包裹请求成功：不把未确认的删除认作坏签名，只保留此前原路径已确认的结果
+    fn finish_wrapped(self) -> SignatureRepair {
+        self.outcome
+    }
+}
+
+/// 判断本次选中的凭据 ID 是否相对于上次完整响应发生换号；相同或未知返回 None
+fn switched_from(previous: Option<u64>, credential_id: u64) -> Option<u64> {
+    previous.filter(|&prev| prev != credential_id)
 }
 
 #[cfg(test)]
@@ -169,6 +180,42 @@ mod tests {
         }
         let outcome = state.finish();
         assert_eq!(outcome.rejected.len(), MAX_TARGETED_SIGNATURE_STRIPS);
+        assert!(outcome.stripped_all);
+    }
+
+    #[test]
+    fn wrap_history_switched_from() {
+        assert_eq!(switched_from(None, 7), None);
+        assert_eq!(switched_from(Some(7), 7), None);
+        assert_eq!(switched_from(Some(0), 0), None);
+        assert_eq!(switched_from(Some(0), 7), Some(0));
+        assert_eq!(switched_from(Some(7), 0), Some(7));
+        assert_eq!(switched_from(Some(7), 12), Some(7));
+    }
+
+    #[test]
+    fn wrap_history_finish_wrapped() {
+        let original = body_with_signatures(3);
+        let mut state = SignatureRepairState::default();
+        assert!(state.advance(&original, &rejection_at(1)));
+        assert!(state.advance(&original, &rejection_at(5)));
+        // s1 已在第二次点名时确认，s3 仍在 unconfirmed；换号包裹成功不得把 s3 认作坏签名
+        let outcome = state.finish_wrapped();
+        assert_eq!(outcome.rejected, ["s1"]);
+        assert!(!outcome.stripped_all);
+
+        // 单次待确认后直接包裹成功：不误判为坏签名，也不伪造 stripped_all
+        let mut single = SignatureRepairState::default();
+        assert!(single.advance(&original, &rejection_at(1)));
+        let outcome = single.finish_wrapped();
+        assert!(outcome.rejected.is_empty());
+        assert!(!outcome.stripped_all);
+
+        // 原路径已经全剥离（stripped_all = true）时，包裹成功仍保留该结果
+        let mut stripped_all = SignatureRepairState::default();
+        assert!(stripped_all.advance(&original, r#"{"reason":"THINKING_SIGNATURE_INVALID"}"#));
+        let outcome = stripped_all.finish_wrapped();
+        assert!(outcome.rejected.is_empty());
         assert!(outcome.stripped_all);
     }
 }
@@ -348,6 +395,7 @@ impl KiroProvider {
         is_compact: bool,
         bound_ids: &[u64],
     ) -> anyhow::Result<super::ApiResponse> {
+        let wrap_history_enabled = self.affinity.wrap_history_on_account_switch();
         // 模型感知路由：确保各账号的实际可用模型探测结果是新的。
         // 探测是全局共享的（缓存 + 串行锁），放在并发 permit 之前，
         // 避免冷启动时大量请求占着额度排队等探测
@@ -371,7 +419,23 @@ impl KiroProvider {
         let api_type = if is_stream { "流式" } else { "非流式" };
 
         // 会话亲和的键（模型信息已在上方提取）
-        let route_keys = Self::extract_route_keys_from_request(request_body);
+        let route_keys = match Self::try_extract_route_keys_from_request(request_body) {
+            Ok(keys) => keys,
+            Err(()) if wrap_history_enabled => {
+                return Err(anyhow::anyhow!(WRAP_ERROR_MSG));
+            }
+            Err(()) => None,
+        };
+        // 换号包裹决策快照：本请求只查一次上次完成账号，且包裹体按需懒生成并复用
+        let previous_completed_account = if wrap_history_enabled {
+            route_keys
+                .as_ref()
+                .and_then(|keys| self.affinity.last_completed_account(&keys.conversation))
+        } else {
+            None
+        };
+        let mut wrap_cache: Option<Option<WrappedRequest>> = None;
+        let mut last_wrap_target: Option<u64> = None;
         // 本次请求内要避开的账号（上游限流、本地限额满、账号失败）：重试时避开，但不改动亲和绑定
         let mut throttled_in_request: Vec<u64> = Vec::new();
         // 其中被上游限流的账号：没有别的可换、重回它时须先退避
@@ -547,7 +611,15 @@ impl KiroProvider {
             );
 
             let url = self.base_url_for(&ctx.credentials, &endpoint);
-            let current_body = signature_repair.body.as_deref().unwrap_or(request_body);
+            let from = switched_from(previous_completed_account, cred_id);
+            if from.is_some() && wrap_cache.is_none() {
+                wrap_cache = Some(wrap_history(request_body)?);
+            }
+            let wrapped = from.and_then(|_| wrap_cache.as_ref().and_then(Option::as_ref));
+            let current_body = match wrapped {
+                Some(w) => w.body.as_str(),
+                None => signature_repair.body.as_deref().unwrap_or(request_body),
+            };
             let kiro_body = Self::rewrite_profile_arn(current_body, &ctx.credentials);
             // 强灌模式下将请求头中的 attempt 夹紧在 1..=MAX_RETRIES_PER_CREDENTIAL，避免发出反常的大序号
             let header_attempt = if hammering {
@@ -662,6 +734,24 @@ impl KiroProvider {
                 url,
                 effective_body.len()
             );
+            if let (Some(from_id), Some(w)) = (from, wrapped) {
+                if last_wrap_target != Some(cred_id) {
+                    tracing::info!(
+                        "[HISTORY-WRAP] from_credential_id={} to_credential_id={} attempt={} api={} messages={} chars={} omitted_images={} current_results={}",
+                        from_id,
+                        cred_id,
+                        attempt + 1,
+                        self.upstream_api().as_str(),
+                        w.stats.messages,
+                        w.stats.chars,
+                        w.stats.omitted_images,
+                        w.stats.current_results
+                    );
+                    last_wrap_target = Some(cred_id);
+                }
+            } else {
+                last_wrap_target = None;
+            }
             let response = match client
                 .post(&url)
                 .headers(headers)
@@ -693,7 +783,10 @@ impl KiroProvider {
             let route = super::UpstreamRoute {
                 credential_id: cred_id,
                 endpoint: endpoint.name,
-                route_keys: route_keys.clone(),
+                route_keys: match wrapped {
+                    Some(w) => Some(w.route_keys.clone()),
+                    None => route_keys.clone(),
+                },
                 model: model.clone(),
                 attempt: attempt as u32 + 1,
             };
@@ -720,7 +813,11 @@ impl KiroProvider {
                 return Ok(super::ApiResponse {
                     response,
                     credential_id: cred_id,
-                    signature_repair: signature_repair.finish(),
+                    signature_repair: if wrapped.is_some() {
+                        signature_repair.finish_wrapped()
+                    } else {
+                        signature_repair.finish()
+                    },
                     credential_in_flight,
                     route,
                 });
@@ -797,7 +894,8 @@ impl KiroProvider {
                 }
                 // 历史推理签名无效（签名损坏或来自其他服务）：删掉被点名的签名立即重试。
                 // 属请求内容问题，不计入账号失败、不退避；模型只是看不到那一轮的思考。
-                if Self::is_thinking_signature_invalid(&body)
+                if wrapped.is_none()
+                    && Self::is_thinking_signature_invalid(&body)
                     && signature_repair.advance(request_body, &body)
                 {
                     tracing::warn!(

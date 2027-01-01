@@ -497,6 +497,10 @@ The admin panel offers "Reset state" in the account menu and the bulk-action foo
 | `softRpmPerCredential` | No | `10` | Per-account soft RPM limit: once reached, new sessions are no longer assigned to the account while existing sessions keep using it; if every account is at the limit, assignment proceeds as usual under the hard limit; `0` disables it. Applies immediately when saved from the settings page |
 | `softRpmSpillToLowerPriority` | No | `true` | `priority` mode only: whether new sessions go to the next tier once the whole top tier is at the soft limit; with `false` they stay in the top tier under the hard limit. Applies immediately when saved from the settings page |
 | `forwardSuggestionMode` | No | `false` | Suggestion Mode input-prediction switch. With the default `false`, the proxy intercepts Claude Code's automatic full-context prediction request after each turn and returns an empty response without Token usage. `true` forwards it upstream to show input suggestions, but each turn incurs one additional full-context billed request. Override with `FORWARD_SUGGESTION_MODE` |
+| `refusalGuard` | No | `off` | Local interception mode after upstream content-filter refusals (`content_filtered`) for follow-up requests that still carry the refused user-message prefix: `off` (default, disabled), `block` (returns 403 `permission_error`), or `reply` (returns a normal `⚠️` response reporting a full context window to prompt client compaction). Relies on refusal audit records (`refusalAuditLimit > 0`). Hot-switchable in Admin settings; override with `REFUSAL_GUARD` |
+| `refusalAuditLimit` | No | `1000` | Maximum number of refusal audit records kept on disk (`0` disables recording and also disables session interception). **Privacy note**: when enabled, metadata is stored in `refusal-audit/index.json` beside `config.json` and each **full refused client request body** is persisted in `refusal-audit/{id}.json` (directory mode `0700`, file mode `0600`), surviving restarts; oldest records are pruned once the limit is exceeded. Hot-adjustable on the Admin Refusal Logs page |
+| `wrapHistoryOnAccountSwitch` | No | `false` | Wrap conversation history into plain text on account switch. Applies only as a one-shot rewrite when the selected credential ID differs from the last credential that completed a response for the session: keeps the system pair, flattens prior turns into `<history>` without historical reasoning/signatures, replaces historical images with omission markers, and if the current turn carries `toolResults`, converts them to text prepended to the current message while keeping current-turn images and `tools`. The next same-account request uses the client's original multi-turn history (not long-term isolation). May lower prompt cache hits and enlarge prompts; `dumpKiroBody` runs before account-switch wrapping and therefore does not capture wrapped wire payloads. Hot-switchable in Admin settings; override with `WRAP_HISTORY_ON_ACCOUNT_SWITCH` |
+| `lastAccountCapacity` | No | `10000` | Physical record capacity of `last-account.bin` (stored beside `config.json`; positive integer). Records only first completions and account changes: grows from `0 B` by `32 B` per entry up to `capacity × 32 B` (`320 KB` by default), then overwrites the oldest-timestamp slot in place. Raising the limit does not compact the file; lowering it immediately compacts via a same-directory temp file and drops the oldest excess records (keep matching temporary disk space available). Survives restarts — mount a writable persistent volume in containers and keep a single writer per file. Writes do not call `fsync`, so an abnormal exit may lose recent writes or leave stale entries (never blocking requests). Hot-adjustable in Admin settings; override with `LAST_ACCOUNT_CAPACITY` |
 | `clientTokenPassthrough` | No | `false` | Client token passthrough: `true` reports returned `usage` fields 1:1 with real values; the default `false` displays values scaled by `0.6657`. It supports third-party clients that calculate context usage from returned usage values. Claude Code's auto-compact trigger timing remains unchanged in either mode. Override with `CLIENT_TOKEN_PASSTHROUGH` |
 | `modelsOfficialAliases` | No | `false` | With `true`, `/v1/models` appends official hyphenated aliases after upstream dotted model IDs (e.g. `claude-opus-4.6` → `claude-opus-4-6`, plus dated IDs for the 4.5 generation), for downstream gateways that build model mappings from the list. Off by default to avoid duplicate entries in Claude Code's model picker. Override with `MODELS_OFFICIAL_ALIASES` |
 | `outputTokensIncludeThinking` | No | `false` | With `true`, the `output_tokens` returned to clients include thinking (matching Anthropic's official accounting); the default `false` counts visible output only. Override with `OUTPUT_TOKENS_INCLUDE_THINKING` |
@@ -520,6 +524,10 @@ Full example:
   "maxRpmPerCredential": 30,
   "softRpmPerCredential": 10,
   "forwardSuggestionMode": false,
+  "refusalGuard": "off",
+  "refusalAuditLimit": 1000,
+  "wrapHistoryOnAccountSwitch": false,
+  "lastAccountCapacity": 10000,
   "clientTokenPassthrough": false,
   "thinkingAsText": false,
   "debugLogs": false
@@ -533,6 +541,10 @@ After configuring `adminPsw`, the Admin settings page manages the following opti
 | Setting | `config.json` field | Behavior after saving |
 |---------|---------------------|-----------------------|
 | Suggestion Mode input suggestions | `forwardSuggestionMode` | Applies immediately |
+| Refusal session guard | `refusalGuard` | Applies immediately (`off` / `block` / `reply`); requires `refusalAuditLimit > 0` |
+| Refusal audit retention limit | `refusalAuditLimit` | Saved from the Refusal Logs page; applies immediately and prunes excess records (`0` disables storage and interception) |
+| Wrap history on account switch | `wrapHistoryOnAccountSwitch` | Applies immediately to subsequent requests; disabling does not clear `last-account.bin` |
+| Last-account record limit | `lastAccountCapacity` | Applies immediately; raising does not compact, lowering immediately compacts and drops the oldest excess records |
 | Client token passthrough | `clientTokenPassthrough` | Applies immediately |
 | Thinking-as-text display | `thinkingAsText` | Applies immediately to subsequent requests only |
 | DEBUG logs | `debugLogs` | Applies immediately; console / log file / Log Viewer stay in sync |

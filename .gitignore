@@ -26,6 +26,9 @@ kiro-rs.pid
 logs/
 server.env
 .env
+last-account.bin
+last-account.bin.tmp
+refusal-audit/
 
 # app/config sensitive files
 /app/config/config.json

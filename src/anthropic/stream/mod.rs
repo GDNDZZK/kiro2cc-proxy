@@ -17,7 +17,8 @@ pub use calib::cap_input_tokens_pub;
 #[cfg(test)]
 pub(crate) use calib::scale_for_client_with;
 pub(crate) use calib::{
-    CLIENT_ASSUMED_CONTEXT_WINDOW, empty_response_oversized_threshold, scale_for_client,
+    CLIENT_ASSUMED_CONTEXT_WINDOW, context_window_for_model, empty_response_oversized_threshold,
+    scale_for_client,
 };
 pub use calib::{
     client_token_passthrough_enabled, output_tokens_include_thinking, set_client_token_passthrough,
@@ -38,8 +39,6 @@ pub use thinking_text::{
 };
 pub(crate) use thinking_text::{strip_dim_markers, strip_rendered_thinking};
 
-#[cfg(test)]
-pub(crate) use calib::context_window_for_model;
 #[cfg(test)]
 pub(crate) use state::SseStateManager;
 #[cfg(test)]

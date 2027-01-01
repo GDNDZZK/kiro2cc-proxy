@@ -627,6 +627,36 @@ mod tests {
         assert_eq!(family(&route_body("a", None, "Read", "x")), None);
     }
 
+    #[test]
+    fn test_try_extract_route_keys_distinguishes_parse_error_from_missing_id() {
+        // 合法 JSON 且包含 conversationId -> Ok(Some(_))
+        let valid = route_body("conv-1", Some("system"), "Read", "hi");
+        assert!(matches!(
+            KiroProvider::try_extract_route_keys_from_request(&valid),
+            Ok(Some(ref keys)) if keys.conversation == "conv-1"
+        ));
+        // 合法 JSON 但缺少 conversationId / conversationState -> Ok(None)
+        assert_eq!(
+            KiroProvider::try_extract_route_keys_from_request(r#"{"conversationState":{}}"#),
+            Ok(None)
+        );
+        assert_eq!(
+            KiroProvider::try_extract_route_keys_from_request(r#"{}"#),
+            Ok(None)
+        );
+        // 非法 JSON -> Err(())
+        assert_eq!(
+            KiroProvider::try_extract_route_keys_from_request("{not valid json"),
+            Err(())
+        );
+        // 深层嵌套触发 serde_json 递归上限 -> Err(())
+        let deeply_nested = format!("{}0{}", "[".repeat(200), "]".repeat(200));
+        assert_eq!(
+            KiroProvider::try_extract_route_keys_from_request(&deeply_nested),
+            Err(())
+        );
+    }
+
     // -------- CreateResponse --------
 
     #[test]
