@@ -63,6 +63,11 @@ func TestDetectWords(t *testing.T) {
 		{"You can only give one reply for each conversation turn.", "VS Code"},
 		{"You are powered by DeepSeek.", "DeepSeek Harness"},
 		{"Using @deepseek-ai/dsh for tasks.", "DeepSeek Harness"},
+		{"Before substantive multi-step work, reuse the goal\u2019s tree or start one with timeline_tree.", "DeepSeek Harness"},
+		{"The Team Lead and all teammates share the same working directory and filesystem.", "DeepSeek Harness"},
+		{"Use the glob tool \u2014 not shell find \u2014 to discover files by path pattern.", "DeepSeek Harness"},
+		{"Track every background job id you start. You are notified in-session when a job finishes \u2014 do not busy-poll.", "DeepSeek Harness"},
+		{"After session resume or fork, an active goal is disarmed: use update_goal action resume to rearm it.", "DeepSeek Harness"},
 	} {
 		matches := defaults.Detect(tc.system)
 		if len(matches) == 0 || matches[0].Harness != tc.want {

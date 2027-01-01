@@ -146,6 +146,11 @@ var DefaultSignatures = []Signature{
 		"deepseek",
 		"DeepSeek Harness",
 		"powered by DeepSeek Harness",
+		"Before substantive multi-step work, reuse the goal's tree or start one with timeline_tree",
+		"The Team Lead and all teammates share the same working directory and filesystem",
+		"Use the glob tool - not shell find",
+		"Track every background job id you start. You are notified in-session when a job finishes",
+		"After session resume or fork, an active goal is disarmed",
 		// Its title agent swaps in its own prompt with no "deepseek" in it;
 		// compaction reuses the main prompt instead.
 		"Create a concise title for an AI coding-assistant session from the supplied human messages.",
