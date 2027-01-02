@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use tokio::time::{Instant, sleep, sleep_until};
 
-use crate::kiro::affinity::RouteKeys;
+use crate::kiro::affinity::{CompletedState, RouteKeys};
 use crate::kiro::create_response::to_create_response_request;
 use crate::kiro::endpoint::{BUCKET_THROTTLE_DURATION, Endpoint, EndpointName, UpstreamApi};
 use crate::kiro::model::credentials::KiroCredentials;
@@ -13,7 +13,7 @@ use crate::model::throttle_log::ThrottleContext;
 use super::SignatureRepair;
 use super::core::{KiroProvider, MAX_RETRIES_PER_CREDENTIAL, MAX_TOTAL_RETRIES};
 use super::errors::{LOCAL_LIMIT_QUEUE, UpstreamRejected};
-use super::history_wrap::{WRAP_ERROR_MSG, WrappedRequest, wrap_history};
+use super::history_wrap::{WRAP_ERROR_MSG, WrapIntent, WrapMode, WrappedRequest, wrap_history};
 
 /// 一次请求内逐个删除坏签名的上限；仍被拒则删除全部历史推理
 ///
@@ -37,7 +37,7 @@ struct SignatureRepairState {
 
 impl SignatureRepairState {
     /// 又一次被拒：确认上一次删除，再删下一个；返回 false 表示已无可删
-    fn advance(&mut self, original_body: &str, error_body: &str) -> bool {
+    fn advance(&mut self, base_body: &str, error_body: &str) -> bool {
         if self.outcome.stripped_all {
             return false;
         }
@@ -52,7 +52,7 @@ impl SignatureRepairState {
             None => true,
         };
 
-        let current = self.body.as_deref().unwrap_or(original_body);
+        let current = self.body.as_deref().unwrap_or(base_body);
         let within_budget = self.outcome.rejected.len() < MAX_TARGETED_SIGNATURE_STRIPS;
         let targeted = rejected_index
             .filter(|_| mapping_holds && within_budget)
@@ -74,6 +74,52 @@ impl SignatureRepairState {
         true
     }
 
+    /// 部分包修复推进：无法定位被拒下标或该下标在当前部分体无可剥离推理时，
+    /// 保守丢弃待确认项，避免映射失配时误认领坏签名
+    fn advance_carry(&mut self, base_body: &str, error_body: &str) -> bool {
+        if self.outcome.stripped_all {
+            return false;
+        }
+
+        let rejected_index = KiroProvider::rejected_history_index(error_body);
+        let current = self.body.as_deref().unwrap_or(base_body);
+        let targeted = rejected_index.and_then(|index| {
+            KiroProvider::strip_history_reasoning_at(current, index)
+                .map(|(body, signature)| (index, body, signature))
+        });
+        let Some((index, body, signature)) = targeted else {
+            self.unconfirmed = None;
+            let Some(stripped_body) = KiroProvider::strip_history_reasoning(current) else {
+                return false;
+            };
+            self.body = Some(stripped_body);
+            self.outcome.stripped_all = true;
+            return true;
+        };
+
+        let mapping_holds = match self.unconfirmed.take() {
+            Some((prev_index, _)) if prev_index == index => false,
+            Some((_, prev_signature)) => {
+                self.outcome.rejected.push(prev_signature);
+                true
+            }
+            None => true,
+        };
+        let within_budget = self.outcome.rejected.len() < MAX_TARGETED_SIGNATURE_STRIPS;
+        if mapping_holds && within_budget {
+            self.body = Some(body);
+            self.unconfirmed = Some((index, signature));
+            return true;
+        }
+
+        let Some(stripped_body) = KiroProvider::strip_history_reasoning(current) else {
+            return false;
+        };
+        self.body = Some(stripped_body);
+        self.outcome.stripped_all = true;
+        true
+    }
+
     /// 请求成功：最近一次删除随之确认
     fn finish(mut self) -> SignatureRepair {
         if let Some((_, signature)) = self.unconfirmed.take() {
@@ -82,15 +128,20 @@ impl SignatureRepairState {
         self.outcome
     }
 
-    /// 包裹请求成功：不把未确认的删除认作坏签名，只保留此前原路径已确认的结果
+    /// 全包请求成功：不把未确认的删除认作坏签名，只保留此前已确认的结果与真实 `stripped_all`
     fn finish_wrapped(self) -> SignatureRepair {
         self.outcome
     }
 }
 
-/// 判断本次选中的凭据 ID 是否相对于上次完整响应发生换号；相同或未知返回 None
-fn switched_from(previous: Option<u64>, credential_id: u64) -> Option<u64> {
-    previous.filter(|&prev| prev != credential_id)
+/// 根据上次完整响应快照与本次选中凭据 ID 决定包裹意图；未知或同号无边界返回 None
+fn wrap_intent(previous: Option<CompletedState>, credential_id: u64) -> Option<WrapIntent> {
+    let prev = previous?;
+    if prev.account != credential_id {
+        Some(WrapIntent::Switch)
+    } else {
+        prev.boundary.map(WrapIntent::Carry)
+    }
 }
 
 #[cfg(test)]
@@ -184,13 +235,31 @@ mod tests {
     }
 
     #[test]
-    fn wrap_history_switched_from() {
-        assert_eq!(switched_from(None, 7), None);
-        assert_eq!(switched_from(Some(7), 7), None);
-        assert_eq!(switched_from(Some(0), 0), None);
-        assert_eq!(switched_from(Some(0), 7), Some(0));
-        assert_eq!(switched_from(Some(7), 0), Some(7));
-        assert_eq!(switched_from(Some(7), 12), Some(7));
+    fn persistent_wrap_intent() {
+        let boundary = crate::kiro::affinity::WrapBoundary {
+            wrap_count: 4,
+            prefix_hash: 0x0123_4567_89ab_cdef,
+        };
+        let state = |account, boundary| Some(CompletedState { account, boundary });
+
+        assert_eq!(wrap_intent(None, 7), None);
+        assert_eq!(wrap_intent(state(7, None), 7), None);
+        assert_eq!(wrap_intent(state(0, None), 0), None);
+        assert_eq!(wrap_intent(state(0, None), 7), Some(WrapIntent::Switch));
+        assert_eq!(wrap_intent(state(7, None), 0), Some(WrapIntent::Switch));
+        assert_eq!(wrap_intent(state(7, None), 12), Some(WrapIntent::Switch));
+        assert_eq!(
+            wrap_intent(state(7, Some(boundary)), 7),
+            Some(WrapIntent::Carry(boundary))
+        );
+        assert_eq!(
+            wrap_intent(state(0, Some(boundary)), 0),
+            Some(WrapIntent::Carry(boundary))
+        );
+        assert_eq!(
+            wrap_intent(state(7, Some(boundary)), 12),
+            Some(WrapIntent::Switch)
+        );
     }
 
     #[test]
@@ -217,6 +286,182 @@ mod tests {
         let outcome = stripped_all.finish_wrapped();
         assert!(outcome.rejected.is_empty());
         assert!(outcome.stripped_all);
+
+        // 部分包路径遇到无下标的签名拒绝：保守清掉 unconfirmed，不把上一项误认领为坏签名
+        let mut carry_unindexed = SignatureRepairState::default();
+        assert!(carry_unindexed.advance_carry(&original, &rejection_at(1)));
+        assert!(
+            carry_unindexed.advance_carry(&original, r#"{"reason":"THINKING_SIGNATURE_INVALID"}"#)
+        );
+        let outcome = carry_unindexed.finish();
+        assert!(outcome.rejected.is_empty());
+        assert!(outcome.stripped_all);
+    }
+
+    #[test]
+    fn persistent_wrap_repair_coordinates() {
+        use crate::kiro::model::requests::conversation::{
+            AssistantMessage, ConversationState, CurrentMessage, HistoryAssistantMessage,
+            HistoryUserMessage, Message, ReasoningContent, ReasoningText, UserInputMessage,
+        };
+        use crate::kiro::model::requests::kiro::KiroRequest;
+
+        let model = "claude-opus-4.6";
+        let asst_with_sig = |content: &str, sig: &str| {
+            Message::Assistant(HistoryAssistantMessage {
+                assistant_response_message: AssistantMessage {
+                    message_id: Some(format!("mid-{sig}")),
+                    content: content.to_string(),
+                    tool_uses: None,
+                    reasoning_content: Some(ReasoningContent {
+                        reasoning_text: ReasoningText {
+                            text: format!("thought-{sig}"),
+                            signature: sig.to_string(),
+                        },
+                    }),
+                },
+            })
+        };
+        let make_full_req = |history: Vec<Message>| {
+            let req = KiroRequest {
+                conversation_state: ConversationState::new("11111111-1111-4111-8111-111111111111")
+                    .with_agent_continuation_id("cont-1")
+                    .with_agent_task_type("vibe")
+                    .with_chat_trigger_type("MANUAL")
+                    .with_current_message(CurrentMessage::new(UserInputMessage::new(
+                        "current", model,
+                    )))
+                    .with_history(history),
+                profile_arn: None,
+                additional_model_request_fields: None,
+            };
+            serde_json::to_string(&req).unwrap()
+        };
+
+        // 构造 keep=2 系统对 + N=6 前缀（其中原 history[5] 含 s_prefix_5）
+        let mut prefix_history = vec![
+            Message::User(HistoryUserMessage::new("You are helpful.", model)),
+            Message::Assistant(HistoryAssistantMessage::new(
+                HistoryAssistantMessage::SYSTEM_ACK,
+            )),
+            Message::user("u1", model),
+            asst_with_sig("a1", "s_prefix_3"),
+            Message::user("u2", model),
+            asst_with_sig("a2", "s_prefix_5"), // 原 history[5]
+            Message::user("u3", model),
+            asst_with_sig("a3", "s_prefix_7"),
+        ];
+        let switch_wrapped =
+            wrap_history(&make_full_req(prefix_history.clone()), WrapIntent::Switch)
+                .unwrap()
+                .expect("prefix should wrap");
+        assert_eq!(switch_wrapped.boundary.wrap_count, 6);
+        // 全包体不含历史推理，无可修
+        assert!(KiroProvider::strip_history_reasoning(&switch_wrapped.body).is_none());
+
+        // 追加尾段 T：原 history[9]=b4(s_tail_9)、history[11]=b5(s_tail_11)
+        prefix_history.push(Message::user("u4", model));
+        prefix_history.push(asst_with_sig("b4", "s_tail_9"));
+        prefix_history.push(Message::user("u5", model));
+        prefix_history.push(asst_with_sig("b5", "s_tail_11"));
+        let carry_wrapped = wrap_history(
+            &make_full_req(prefix_history.clone()),
+            WrapIntent::Carry(switch_wrapped.boundary),
+        )
+        .unwrap()
+        .expect("should carry");
+        assert_eq!(carry_wrapped.mode, WrapMode::Carry);
+        assert_eq!(carry_wrapped.stats.messages, 6);
+        assert_eq!(carry_wrapped.stats.retained, 4);
+        // 包裹后坐标：0..2 系统对、2..4 合成对、4=u4、5=b4(s_tail_9)、6=u5、7=b5(s_tail_11)
+        assert!(!carry_wrapped.body.contains("s_prefix_5"));
+        assert!(carry_wrapped.body.contains("s_tail_9"));
+        assert!(carry_wrapped.body.contains("s_tail_11"));
+
+        // 1. 上游点名 messages.5：只删包裹体 history[5]（即原 history[9] 的 s_tail_9），保留 s_tail_11
+        let mut carry_repair = SignatureRepairState::default();
+        assert!(carry_repair.advance_carry(&carry_wrapped.body, &rejection_at(5)));
+        assert_eq!(remaining_signatures(&carry_repair), ["s_tail_11"]);
+        // 若 B 待确认 s_tail_9 时切到 C 全包成功：finish_wrapped 不确认 s_tail_9
+        let mut pending_b = SignatureRepairState::default();
+        assert!(pending_b.advance_carry(&carry_wrapped.body, &rejection_at(5)));
+        let switched_outcome = pending_b.finish_wrapped();
+        assert!(switched_outcome.rejected.is_empty());
+        assert!(!switched_outcome.stripped_all);
+        // 若 C 失败切回 B，复用 B 的修复体成功：finish() 确认 s_tail_9
+        let confirmed_b = carry_repair.finish();
+        assert_eq!(confirmed_b.rejected, ["s_tail_9"]);
+        assert!(!confirmed_b.stripped_all);
+
+        // 2. 缺下标拒绝不误认领待确认项，直接剥离剩余尾段推理
+        let mut missing_idx = SignatureRepairState::default();
+        assert!(missing_idx.advance_carry(&carry_wrapped.body, &rejection_at(5)));
+        assert!(missing_idx.advance_carry(
+            &carry_wrapped.body,
+            r#"{"reason":"THINKING_SIGNATURE_INVALID"}"#
+        ));
+        assert!(remaining_signatures(&missing_idx).is_empty());
+        let missing_outcome = missing_idx.finish();
+        assert!(missing_outcome.rejected.is_empty());
+        assert!(missing_outcome.stripped_all);
+        // 已全剥离后再次拒绝：返回 false 退出
+        let mut exhausted = SignatureRepairState::default();
+        assert!(exhausted.advance_carry(
+            &carry_wrapped.body,
+            r#"{"reason":"THINKING_SIGNATURE_INVALID"}"#
+        ));
+        assert!(!exhausted.advance_carry(&carry_wrapped.body, &rejection_at(5)));
+
+        // 3. 同一位置再次被点名：映射不符，放弃逐项删除并全剥离且不认领误删项
+        let mut same_idx = SignatureRepairState::default();
+        assert!(same_idx.advance_carry(&carry_wrapped.body, &rejection_at(5)));
+        assert!(same_idx.advance_carry(&carry_wrapped.body, &rejection_at(5)));
+        assert!(remaining_signatures(&same_idx).is_empty());
+        let same_outcome = same_idx.finish();
+        assert!(same_outcome.rejected.is_empty());
+        assert!(same_outcome.stripped_all);
+
+        // 3b. 新下标不等于旧下标但不可剥离（如 user 槽或越界下标）：映射不成立，不得提前确认旧 unconfirmed
+        for invalid_idx in [4usize, 99usize] {
+            let mut unstrippable = SignatureRepairState::default();
+            assert!(unstrippable.advance_carry(&carry_wrapped.body, &rejection_at(5)));
+            assert!(unstrippable.advance_carry(&carry_wrapped.body, &rejection_at(invalid_idx)));
+            assert!(remaining_signatures(&unstrippable).is_empty());
+            let outcome = unstrippable.finish();
+            assert!(
+                outcome.rejected.is_empty(),
+                "invalid_idx={invalid_idx} 不应误确认上一项 s_tail_9"
+            );
+            assert!(outcome.stripped_all);
+        }
+
+        // 4. 先确认 s_tail_9，再待确认 s_tail_11 时切 C 全包成功：保留已确认的 s_tail_9，不确认 s_tail_11
+        let mut partial_confirmed = SignatureRepairState::default();
+        assert!(partial_confirmed.advance_carry(&carry_wrapped.body, &rejection_at(5)));
+        assert!(partial_confirmed.advance_carry(&carry_wrapped.body, &rejection_at(7)));
+        let partial_outcome = partial_confirmed.finish_wrapped();
+        assert_eq!(partial_outcome.rejected, ["s_tail_9"]);
+        assert!(!partial_outcome.stripped_all);
+
+        // 5. 超逐项预算（MAX_TARGETED_SIGNATURE_STRIPS）：前 4 项确认，第 5 次回退全剥离
+        let mut many_tail = prefix_history[..8].to_vec();
+        for i in 0..(MAX_TARGETED_SIGNATURE_STRIPS + 2) {
+            many_tail.push(Message::user(format!("ut{i}"), model));
+            many_tail.push(asst_with_sig(&format!("bt{i}"), &format!("s_budget_{i}")));
+        }
+        let many_carry = wrap_history(
+            &make_full_req(many_tail),
+            WrapIntent::Carry(switch_wrapped.boundary),
+        )
+        .unwrap()
+        .expect("many tail should carry");
+        let mut budget_state = SignatureRepairState::default();
+        for i in 0..=MAX_TARGETED_SIGNATURE_STRIPS {
+            assert!(budget_state.advance_carry(&many_carry.body, &rejection_at(5 + 2 * i)));
+        }
+        let budget_outcome = budget_state.finish();
+        assert_eq!(budget_outcome.rejected.len(), MAX_TARGETED_SIGNATURE_STRIPS);
+        assert!(budget_outcome.stripped_all);
     }
 }
 
@@ -426,25 +671,26 @@ impl KiroProvider {
             }
             Err(()) => None,
         };
-        // 换号包裹决策快照：本请求只查一次上次完成账号，且包裹体按需懒生成并复用
-        let previous_completed_account = if wrap_history_enabled {
+        // 换号包裹决策快照：本请求只查一次上次完成状态，全包与部分包派生体分开懒生成并复用
+        let previous_completed = if wrap_history_enabled {
             route_keys
                 .as_ref()
-                .and_then(|keys| self.affinity.last_completed_account(&keys.conversation))
+                .and_then(|keys| self.affinity.last_completed(&keys.conversation))
         } else {
             None
         };
-        let mut wrap_cache: Option<Option<WrappedRequest>> = None;
-        let mut last_wrap_target: Option<u64> = None;
+        let mut switch_cache: Option<Option<WrappedRequest>> = None;
+        let mut carry_cache: Option<Option<WrappedRequest>> = None;
+        let mut last_wrap_target: Option<(u64, WrapMode)> = None;
         // 本次请求内要避开的账号（上游限流、本地限额满、账号失败）：重试时避开，但不改动亲和绑定
         let mut throttled_in_request: Vec<u64> = Vec::new();
         // 其中被上游限流的账号：没有别的可换、重回它时须先退避
         let mut upstream_throttled: Vec<u64> = Vec::new();
         // 本地限额排队截止时刻：首次真正排队时起算，本请求内各次排队共用
         let mut queue_deadline: Option<Instant> = None;
-        // 历史推理签名被拒后的请求体删改
-        let mut signature_repair = SignatureRepairState::default();
-        // 删改签名后的重试属请求内容问题，不占故障转移配额：每删改一次放宽一次上限
+        // 历史推理签名被拒后的请求体删改：原体与部分包各自隔离基体与修复进度
+        let mut raw_repair = SignatureRepairState::default();
+        let mut carry_repair = SignatureRepairState::default();
         let mut attempt_limit = max_retries;
         // 本次请求遇到过上游限流（429，或因限流跳过账号）：最终失败时按 429 告知客户端
         let mut throttled = false;
@@ -611,14 +857,28 @@ impl KiroProvider {
             );
 
             let url = self.base_url_for(&ctx.credentials, &endpoint);
-            let from = switched_from(previous_completed_account, cred_id);
-            if from.is_some() && wrap_cache.is_none() {
-                wrap_cache = Some(wrap_history(request_body)?);
-            }
-            let wrapped = from.and_then(|_| wrap_cache.as_ref().and_then(Option::as_ref));
+            let intent = wrap_intent(previous_completed, cred_id);
+            let wrapped = match intent {
+                None => None,
+                Some(WrapIntent::Switch) => {
+                    if switch_cache.is_none() {
+                        switch_cache = Some(wrap_history(request_body, WrapIntent::Switch)?);
+                    }
+                    switch_cache.as_ref().and_then(Option::as_ref)
+                }
+                Some(carry @ WrapIntent::Carry(_)) => {
+                    if carry_cache.is_none() {
+                        carry_cache = Some(wrap_history(request_body, carry)?);
+                    }
+                    carry_cache.as_ref().and_then(Option::as_ref)
+                }
+            };
+            let is_repairable_carry =
+                wrapped.is_some_and(|w| w.mode == WrapMode::Carry && w.stats.retained > 0);
             let current_body = match wrapped {
+                None => raw_repair.body.as_deref().unwrap_or(request_body),
+                Some(w) if is_repairable_carry => carry_repair.body.as_deref().unwrap_or(&w.body),
                 Some(w) => w.body.as_str(),
-                None => signature_repair.body.as_deref().unwrap_or(request_body),
             };
             let kiro_body = Self::rewrite_profile_arn(current_body, &ctx.credentials);
             // 强灌模式下将请求头中的 attempt 夹紧在 1..=MAX_RETRIES_PER_CREDENTIAL，避免发出反常的大序号
@@ -734,20 +994,59 @@ impl KiroProvider {
                 url,
                 effective_body.len()
             );
-            if let (Some(from_id), Some(w)) = (from, wrapped) {
-                if last_wrap_target != Some(cred_id) {
-                    tracing::info!(
-                        "[HISTORY-WRAP] from_credential_id={} to_credential_id={} attempt={} api={} messages={} chars={} omitted_images={} current_results={}",
-                        from_id,
-                        cred_id,
-                        attempt + 1,
-                        self.upstream_api().as_str(),
-                        w.stats.messages,
-                        w.stats.chars,
-                        w.stats.omitted_images,
-                        w.stats.current_results
-                    );
-                    last_wrap_target = Some(cred_id);
+            if let (Some(prev), Some(w)) = (previous_completed, wrapped) {
+                if last_wrap_target != Some((cred_id, w.mode)) {
+                    let from_id = prev.account;
+                    let api = self.upstream_api().as_str();
+                    match w.mode {
+                        WrapMode::Switch => {
+                            tracing::info!(
+                                "[HISTORY-WRAP] mode=switch from_credential_id={} to_credential_id={} attempt={} api={} messages={} retained={} chars={} omitted_images={} boundary_results={} current_results={}",
+                                from_id,
+                                cred_id,
+                                attempt + 1,
+                                api,
+                                w.stats.messages,
+                                w.stats.retained,
+                                w.stats.chars,
+                                w.stats.omitted_images,
+                                w.stats.boundary_results,
+                                w.stats.current_results
+                            );
+                        }
+                        WrapMode::Carry => {
+                            tracing::debug!(
+                                "[HISTORY-WRAP] mode=carry from_credential_id={} to_credential_id={} attempt={} api={} messages={} retained={} chars={} omitted_images={} boundary_results={} current_results={}",
+                                from_id,
+                                cred_id,
+                                attempt + 1,
+                                api,
+                                w.stats.messages,
+                                w.stats.retained,
+                                w.stats.chars,
+                                w.stats.omitted_images,
+                                w.stats.boundary_results,
+                                w.stats.current_results
+                            );
+                        }
+                        WrapMode::Reanchor(reason) => {
+                            tracing::info!(
+                                "[HISTORY-WRAP] mode=reanchor reason={} from_credential_id={} to_credential_id={} attempt={} api={} messages={} retained={} chars={} omitted_images={} boundary_results={} current_results={}",
+                                reason.as_str(),
+                                from_id,
+                                cred_id,
+                                attempt + 1,
+                                api,
+                                w.stats.messages,
+                                w.stats.retained,
+                                w.stats.chars,
+                                w.stats.omitted_images,
+                                w.stats.boundary_results,
+                                w.stats.current_results
+                            );
+                        }
+                    }
+                    last_wrap_target = Some((cred_id, w.mode));
                 }
             } else {
                 last_wrap_target = None;
@@ -787,6 +1086,7 @@ impl KiroProvider {
                     Some(w) => Some(w.route_keys.clone()),
                     None => route_keys.clone(),
                 },
+                wrap_boundary: wrapped.map(|w| w.boundary),
                 model: model.clone(),
                 attempt: attempt as u32 + 1,
             };
@@ -810,14 +1110,19 @@ impl KiroProvider {
                 // 亲和绑定的限流计数要等响应完整产出才清零（UpstreamFeedback::completed）：
                 // 响应头 200 后流中途仍可能被限流
                 self.token_manager.report_success(cred_id);
+                let signature_repair = if wrapped.is_none() {
+                    raw_repair.finish()
+                } else if is_repairable_carry {
+                    carry_repair.finish()
+                } else if previous_completed.and_then(|s| s.boundary).is_some() {
+                    carry_repair.finish_wrapped()
+                } else {
+                    raw_repair.finish_wrapped()
+                };
                 return Ok(super::ApiResponse {
                     response,
                     credential_id: cred_id,
-                    signature_repair: if wrapped.is_some() {
-                        signature_repair.finish_wrapped()
-                    } else {
-                        signature_repair.finish()
-                    },
+                    signature_repair,
                     credential_in_flight,
                     route,
                 });
@@ -892,25 +1197,38 @@ impl KiroProvider {
                     ));
                     continue;
                 }
-                // 历史推理签名无效（签名损坏或来自其他服务）：删掉被点名的签名立即重试。
+                // 历史推理签名无效（签名损坏或来自其他服务）：原体或带结构化尾段的部分包
+                // 删掉被点名的签名立即重试；全包体不含历史推理，不修复。
                 // 属请求内容问题，不计入账号失败、不退避；模型只是看不到那一轮的思考。
-                if wrapped.is_none()
-                    && Self::is_thinking_signature_invalid(&body)
-                    && signature_repair.advance(request_body, &body)
-                {
-                    tracing::warn!(
-                        stripped_all = signature_repair.outcome.stripped_all,
-                        "历史推理签名被上游拒绝，删除后重试: {}",
-                        body
-                    );
-                    attempt_limit += 1;
-                    last_error = Some(anyhow::anyhow!(
-                        "{} API 请求失败: {} {}",
-                        api_type,
-                        status,
-                        body
-                    ));
-                    continue;
+                if Self::is_thinking_signature_invalid(&body) {
+                    let repaired = if wrapped.is_none() {
+                        raw_repair
+                            .advance(request_body, &body)
+                            .then_some(("raw", raw_repair.outcome.stripped_all))
+                    } else if is_repairable_carry {
+                        wrapped.and_then(|w| {
+                            carry_repair
+                                .advance_carry(&w.body, &body)
+                                .then_some(("carry", carry_repair.outcome.stripped_all))
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some((repair_mode, stripped_all)) = repaired {
+                        tracing::warn!(
+                            mode = repair_mode,
+                            stripped_all,
+                            "历史推理签名被上游拒绝，删除后重试"
+                        );
+                        attempt_limit += 1;
+                        last_error = Some(anyhow::anyhow!(
+                            "{} API 请求失败: {} {}",
+                            api_type,
+                            status,
+                            body
+                        ));
+                        continue;
+                    }
                 }
                 return Err(UpstreamRejected::new(api_type, status, body).into());
             }

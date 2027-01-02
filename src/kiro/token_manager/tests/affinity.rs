@@ -73,7 +73,7 @@ pub(crate) mod tests {
         avoid: &[u64],
     ) -> (u64, Placement) {
         let routed = route_keys(manager, affinity, keys, None, avoid).await;
-        affinity.on_completed(keys, routed.0);
+        affinity.on_completed(keys, routed.0, None);
         routed
     }
 

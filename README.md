@@ -522,8 +522,8 @@ Kiro 上游的 4 个接入端点（`ide` / `runtime` / `codewhisperer` / `amazon
 | `forwardSuggestionMode` | 否 | `false` | Suggestion Mode 输入建议请求放行开关。`false`（默认）时服务端拦截 Claude Code 每轮对话后自动发起的全量上下文预测请求并返回空响应，不产生 Token 消耗；`true` 时正常转发上游，以展示输入建议，但每轮会额外产生一次全量上下文计费请求。可用环境变量 `FORWARD_SUGGESTION_MODE` 覆盖 |
 | `refusalGuard` | 否 | `off` | 会话被上游拒答（`content_filtered`）后对后续仍携带被拒用户消息前缀的请求的本地拦截模式：`off`（默认，不拦截）、`block`（返回 403 `permission_error`）、`reply`（返回含 `⚠️` 提示的正常响应并报满上下文以触发客户端压缩）。拦截依赖拒答审计记录（`refusalAuditLimit > 0`）；可在 Admin 设置页热切换，可用环境变量 `REFUSAL_GUARD` 覆盖 |
 | `refusalAuditLimit` | 否 | `1000` | 拒答审计日志保留条数（`0` 表示禁用记录，会话拦截也随之失效）。**隐私说明**：开启后会将被拒请求的元数据写入 `config.json` 同目录的 `refusal-audit/index.json`，并将**被拒客户端请求的完整原文**单独保存为 `refusal-audit/{id}.json`（目录权限 `0700`、文件权限 `0600`），重启后仍有效；超过上限自动删除最旧记录。可在 Admin「拒答日志」页热调整并立即裁剪 |
-| `wrapHistoryOnAccountSwitch` | 否 | `false` | 换号续写时将历史转成文本开关。仅当本会话本次实际选中的凭据 ID 不同于上次完整产出响应的凭据 ID 时，把历史多轮（保留系统对）一次性转为纯文本 `<history>`，移除历史推理明文/签名，历史图片只留省略提示；若本轮带 `toolResults`，按工具名文本化前置到本轮正文并移除结构化结果，保留本轮图片和 `tools`。下一轮同号时恢复客户端原始多轮结构（并非长期隔离旧号历史）。可能降低上游 prompt cache 命中率并增加提示词长度；`dumpKiroBody` 发生在转换后、换号包裹前，落盘内容不代表包裹后的最终线缆发送体。可在 Admin 设置页热切换，可用环境变量 `WRAP_HISTORY_ON_ACCOUNT_SWITCH` 覆盖 |
-| `lastAccountCapacity` | 否 | `10000` | 上次完成账号索引 `last-account.bin`（位于配置文件同目录）的物理记录条数上限（须为正整数）。仅记录首次建键与换号完成，文件从 `0 B` 起每次追加 `32 B`，增长至 `容量 × 32 B`（默认 `320 KB`）后原地覆盖时间戳最旧的记录。调大上限不整理文件，继续在末尾增长；调小上限会立即整理并删除最旧的超出记录（写入同目录临时文件后原子替换，需预留同等临时空间）。支持跨重启恢复，容器部署请挂载可写持久卷且勿多进程共享同一文件；写入不强制 `fsync`，异常退出可能丢失未刷盘记录或读到旧账号（不阻断请求）。可在 Admin 设置页热调整，可用环境变量 `LAST_ACCOUNT_CAPACITY` 覆盖 |
+| `wrapHistoryOnAccountSwitch` | 否 | `false` | 换号截断边界包裹历史开关。当本会话本次实际选中的凭据 ID 不同于上次完整产出响应的凭据 ID 时，保留系统提示配对，将全部非系统历史转为纯文本 `<history>`，移除其中的推理明文/签名和历史图片二进制（仅留省略提示），并将本轮 `toolResults` 文本化前置到本轮正文（保留本轮图片和 `tools`），仅在完整响应后提交账号与截断边界（非系统元素数与前缀指纹）。同号续写时沿用此边界，仅重建边界前的旧历史文本，边界后的本号多轮结构（含推理签名、图片和工具调用）正常回放，跨边界落入首个保留 user 的 `toolResults` 同样转为文字前置。若长度不足、前缀指纹变化、角色错位或工具配对不安全，则按本次原体全量重包并仅在完成后更新边界。稳定前提下边界前前缀保持一致以利于缓存复用，但动态系统提示、合并消息或失配重包仍可能影响缓存命中；关闭期间按原历史发送且完成请求会清除该会话边界，重新开启无法追溯旧边界；冷启动（无 v2 记录）或记录淘汰时首轮按原历史发送。`dumpKiroBody` 发生在转换后、包裹前，不代表包裹后的最终线缆发送体。可在 Admin 设置页热切换，可用环境变量 `WRAP_HISTORY_ON_ACCOUNT_SWITCH` 覆盖 |
+| `lastAccountCapacity` | 否 | `10000` | 上次完成账号与截断边界索引 `last-account-v2.bin`（位于配置文件同目录；旧版 `last-account.bin` 启动时忽略且不迁移、不修改）的物理记录条数上限（须为正整数）。仅在首次建键、换号完成、重锚边界变化或清除旧边界时写入（同号正常沿用边界不写盘、不刷新淘汰时间），文件从 `0 B` 起每次追加 `48 B`（含截断边界与 CRC32 校验），增长至 `容量 × 48 B`（默认 `480 KB`）后原地覆盖时间戳最旧的记录。调大上限不整理文件，继续在末尾增长；调小上限会立即整理并删除最旧的超出记录（写入同目录临时文件后原子替换，需预留同等临时空间）。支持跨重启恢复，容器部署请挂载可写持久卷且勿多进程共享同一文件；写入不强制 `fsync`，异常退出可能丢失未刷盘记录或读到旧状态（不阻断请求）。可在 Admin 设置页热调整，可用环境变量 `LAST_ACCOUNT_CAPACITY` 覆盖 |
 | `clientTokenPassthrough` | 否 | `false` | 客户端 token 直通：`true` 时返回给客户端的 `usage` 字段 1:1 上报真实值；`false`（默认）时按 `0.6657` 系数缩放展示。适用于按返回用量统计上下文占用的第三方客户端；无论开关状态如何，Claude Code 的 auto-compact 触发时机保持不变。可用环境变量 `CLIENT_TOKEN_PASSTHROUGH` 覆盖 |
 | `modelsOfficialAliases` | 否 | `false` | `true` 时 `/v1/models` 为上游点号模型 ID 追加官方连字符别名（如 `claude-opus-4.6` → `claude-opus-4-6`，4.5 代际再追加带日期的 ID），供按模型列表生成映射的下游网关使用；默认关闭，避免 Claude Code 模型选择器出现重复项。可用环境变量 `MODELS_OFFICIAL_ALIASES` 覆盖 |
 | `outputTokensIncludeThinking` | 否 | `false` | `true` 时返回给客户端的 `output_tokens` 包含 thinking（与 Anthropic 官方口径一致）；`false`（默认）只计可见输出。可用环境变量 `OUTPUT_TOKENS_INCLUDE_THINKING` 覆盖 |
@@ -566,7 +566,7 @@ Kiro 上游的 4 个接入端点（`ide` / `runtime` / `codewhisperer` / `amazon
 | Suggestion Mode 输入建议 | `forwardSuggestionMode` | 立即热生效 |
 | 拒答会话拦截 | `refusalGuard` | 立即热生效（`off` / `block` / `reply`），依赖 `refusalAuditLimit > 0` |
 | 拒答审计保留条数 | `refusalAuditLimit` | 在「拒答日志」页保存，立即热生效并删除超出上限的旧记录；`0` 禁用落盘与拦截 |
-| 换号时包裹历史 | `wrapHistoryOnAccountSwitch` | 立即热生效，仅影响之后的新请求；关闭不清空 `last-account.bin` |
+| 换号时包裹历史 | `wrapHistoryOnAccountSwitch` | 立即热生效，仅影响之后的新请求；关闭不清空 `last-account-v2.bin`（关闭期间完成请求会清除该会话边界） |
 | 上次完成账号记录上限 | `lastAccountCapacity` | 立即热生效；调大不整理文件，调小立即整理并删除最旧的超出记录 |
 | 客户端 token 直通 | `clientTokenPassthrough` | 立即热生效 |
 | 思考内容文本化展示 | `thinkingAsText` | 立即热生效，仅影响之后的新请求 |

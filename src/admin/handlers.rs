@@ -560,7 +560,7 @@ pub async fn set_wrap_history(
             let ring_path = if cap < current_cap {
                 let Some(ref cfg_path) = config_path else {
                     let error =
-                        AdminErrorResponse::internal_error("无法定位 last-account.bin 路径");
+                        AdminErrorResponse::internal_error("无法定位 last-account-v2.bin 路径");
                     return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(error))
                         .into_response();
                 };
@@ -568,21 +568,21 @@ pub async fn set_wrap_history(
                     .parent()
                     .filter(|p| !p.as_os_str().is_empty())
                     .unwrap_or_else(|| std::path::Path::new("."));
-                parent.join("last-account.bin")
+                parent.join(crate::kiro::affinity::COMPLETION_FILE)
             } else {
                 config_path
                     .as_deref()
                     .and_then(|p| p.parent())
                     .filter(|p| !p.as_os_str().is_empty())
                     .unwrap_or_else(|| std::path::Path::new("."))
-                    .join("last-account.bin")
+                    .join(crate::kiro::affinity::COMPLETION_FILE)
             };
             if let Err(err) = affinity.resize_completion_ring(ring_path, cap).await {
                 if err.kind() == std::io::ErrorKind::WouldBlock {
                     let error = AdminErrorResponse::new("conflict", "记录表正在并发更新，请重试");
                     return (axum::http::StatusCode::CONFLICT, Json(error)).into_response();
                 }
-                tracing::error!(error = %err, "调整 last-account.bin 容量失败");
+                tracing::error!(error = %err, "调整 last-account-v2.bin 容量失败");
                 let error = AdminErrorResponse::internal_error("调整上次完成账号记录上限失败");
                 return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(error))
                     .into_response();
@@ -1387,7 +1387,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("config.json");
         std::fs::write(&cfg_path, r#"{"host":"127.0.0.1","port":8080}"#).unwrap();
-        let ring_path = dir.join("last-account.bin");
+        let ring_path = dir.join(crate::kiro::affinity::COMPLETION_FILE);
         let affinity = std::sync::Arc::new(crate::kiro::affinity::Affinity::new());
         affinity.init_completion_ring(ring_path, 16).await;
         let state = make_wrap_history_admin_state(Some(affinity.clone()), Some(cfg_path.clone()));
@@ -1506,28 +1506,39 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("config.json");
         std::fs::write(&cfg_path, r#"{"host":"127.0.0.1","port":8080}"#).unwrap();
-        let ring_path = dir.join("last-account.bin");
+        let ring_path = dir.join(crate::kiro::affinity::COMPLETION_FILE);
         let affinity = std::sync::Arc::new(crate::kiro::affinity::Affinity::new());
         affinity.init_completion_ring(ring_path.clone(), 5).await;
 
+        let boundary_conv3 = crate::kiro::affinity::WrapBoundary {
+            wrap_count: 4,
+            prefix_hash: 0x0000_0000_0000_0000,
+        };
+        let boundary_conv0 = crate::kiro::affinity::WrapBoundary {
+            wrap_count: 6,
+            prefix_hash: 0xCAFE_BABE_1234_5678,
+        };
         // 写入 4 条不同会话记录（含 1 个重复会话换号，共 5 条物理记录、4 个去重会话）
         let convs: Vec<String> = (0..4).map(|_| uuid::Uuid::new_v4().to_string()).collect();
         for (idx, c) in convs.iter().enumerate() {
+            let boundary = if idx == 3 { Some(boundary_conv3) } else { None };
             affinity.on_completed(
                 &crate::kiro::affinity::RouteKeys {
                     conversation: c.clone(),
                     prefix_family: None,
                 },
                 idx as u64 + 1,
+                boundary,
             );
         }
-        // 让 convs[0] 换号，变成最新记录
+        // 让 convs[0] 换号并带边界，变成最新记录
         affinity.on_completed(
             &crate::kiro::affinity::RouteKeys {
                 conversation: convs[0].clone(),
                 prefix_family: None,
             },
             99,
+            Some(boundary_conv0),
         );
         let state = make_wrap_history_admin_state(Some(affinity.clone()), Some(cfg_path.clone()));
 
@@ -1537,7 +1548,7 @@ mod tests {
         assert_eq!(body["entryCount"], 4);
 
         // 缩容被同名目录阻断：返回 500，不改开关、不改内存容量、不写配置
-        let blocker = dir.join("last-account.bin.tmp");
+        let blocker = dir.join(format!("{}.tmp", crate::kiro::affinity::COMPLETION_FILE));
         std::fs::create_dir(&blocker).unwrap();
         let resp = set_wrap_history(
             State(state.clone()),
@@ -1573,11 +1584,58 @@ mod tests {
         assert_eq!(body["enabled"], true);
         assert_eq!(body["capacity"], 2);
         assert_eq!(body["entryCount"], 2);
-        assert_eq!(affinity.last_completed_account(&convs[0]), Some(99));
-        assert_eq!(affinity.last_completed_account(&convs[3]), Some(4));
-        assert_eq!(affinity.last_completed_account(&convs[1]), None);
-        assert_eq!(affinity.last_completed_account(&convs[2]), None);
-        assert_eq!(std::fs::metadata(&ring_path).unwrap().len(), 64);
+        assert_eq!(
+            affinity.last_completed(&convs[0]),
+            Some(crate::kiro::affinity::CompletedState {
+                account: 99,
+                boundary: Some(boundary_conv0),
+            })
+        );
+        assert_eq!(
+            affinity.last_completed(&convs[3]),
+            Some(crate::kiro::affinity::CompletedState {
+                account: 4,
+                boundary: Some(boundary_conv3),
+            })
+        );
+        assert_eq!(affinity.last_completed(&convs[1]), None);
+        assert_eq!(affinity.last_completed(&convs[2]), None);
+        assert_eq!(
+            std::fs::metadata(&ring_path).unwrap().len(),
+            (2 * crate::kiro::affinity::SLOT_BYTES) as u64
+        );
+
+        // 重开文件后可查完整账号与边界
+        let reopened = crate::kiro::affinity::Affinity::new();
+        reopened.init_completion_ring(ring_path.clone(), 2).await;
+        assert_eq!(
+            reopened.last_completed(&convs[0]),
+            Some(crate::kiro::affinity::CompletedState {
+                account: 99,
+                boundary: Some(boundary_conv0),
+            })
+        );
+        assert_eq!(
+            reopened.last_completed(&convs[3]),
+            Some(crate::kiro::affinity::CompletedState {
+                account: 4,
+                boundary: Some(boundary_conv3),
+            })
+        );
+
+        // 调大容量：原文件字节不动
+        let bytes_before_grow = std::fs::read(&ring_path).unwrap();
+        let resp = set_wrap_history(
+            State(state.clone()),
+            Ok(Json(super::super::types::SetWrapHistoryRequest {
+                enabled: None,
+                capacity: Some(6),
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(std::fs::read(&ring_path).unwrap(), bytes_before_grow);
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1589,7 +1647,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("config.json");
         // 配置文件初始缺失，但环形文件已初始化在同目录
-        let ring_path = dir.join("last-account.bin");
+        let ring_path = dir.join(crate::kiro::affinity::COMPLETION_FILE);
         let affinity = std::sync::Arc::new(crate::kiro::affinity::Affinity::new());
         affinity.init_completion_ring(ring_path.clone(), 8).await;
         for idx in 0..5u64 {
@@ -1599,6 +1657,10 @@ mod tests {
                     prefix_family: None,
                 },
                 idx + 1,
+                Some(crate::kiro::affinity::WrapBoundary {
+                    wrap_count: idx as u32 + 1,
+                    prefix_hash: idx * 31,
+                }),
             );
         }
         let state = make_wrap_history_admin_state(Some(affinity.clone()), Some(cfg_path.clone()));
@@ -1616,8 +1678,10 @@ mod tests {
         assert_eq!(resp.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
         let err_body = response_json(resp).await;
         assert_eq!(err_body["error"]["message"], "持久化失败，但运行时已生效");
-        assert_eq!(std::fs::metadata(&ring_path).unwrap().len(), 96);
-
+        assert_eq!(
+            std::fs::metadata(&ring_path).unwrap().len(),
+            (3 * crate::kiro::affinity::SLOT_BYTES) as u64
+        );
         let resp = get_wrap_history(State(state.clone())).await.into_response();
         let body = response_json(resp).await;
         assert_eq!(body["enabled"], true);

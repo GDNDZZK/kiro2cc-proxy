@@ -690,6 +690,7 @@ mod tests {
             credential_id,
             endpoint,
             route_keys: None,
+            wrap_boundary: None,
             model: None,
             attempt: 1,
         }
@@ -1136,5 +1137,537 @@ mod tests {
             .await;
         assert!(err.is_err(), "中途关闭开关应立即退出重试并返回 429");
         assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 12);
+    }
+
+    #[test]
+    fn test_upstream_feedback_completed_propagates_wrap_boundary() {
+        let creds = KiroCredentials {
+            id: Some(7),
+            refresh_token: Some("a".repeat(150)),
+            ..Default::default()
+        };
+        let provider = Arc::new(create_test_provider(Config::default(), creds));
+        let conv = uuid::Uuid::new_v4().to_string();
+        let boundary = crate::kiro::affinity::WrapBoundary {
+            wrap_count: 4,
+            prefix_hash: 0x1234_5678_9abc_def0,
+        };
+        let route = UpstreamRoute {
+            credential_id: 7,
+            endpoint: EndpointName::Runtime,
+            route_keys: Some(crate::kiro::affinity::RouteKeys {
+                conversation: conv.clone(),
+                prefix_family: None,
+            }),
+            wrap_boundary: Some(boundary),
+            model: Some("claude-sonnet-4.5".to_string()),
+            attempt: 1,
+        };
+        let feedback = crate::kiro::provider::UpstreamFeedback::new(Arc::clone(&provider), route);
+
+        // 拒答与异常结束不写完成记录
+        feedback.refused("refused");
+        feedback.abnormal("truncated");
+        assert_eq!(provider.affinity().last_completed(&conv), None);
+
+        // 仅 completed 提交账号与截断边界
+        feedback.completed();
+        assert_eq!(
+            provider.affinity().last_completed(&conv),
+            Some(crate::kiro::affinity::CompletedState {
+                account: 7,
+                boundary: Some(boundary),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn persistent_wrap_feedback() {
+        use crate::kiro::affinity::CompletedState;
+        use crate::kiro::model::requests::conversation::{
+            AssistantMessage, ConversationState, CurrentMessage, HistoryAssistantMessage,
+            HistoryUserMessage, Message, ReasoningContent, ReasoningText, UserInputMessage,
+        };
+        use crate::kiro::model::requests::kiro::KiroRequest;
+        use crate::kiro::provider::UpstreamFeedback;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        async fn spawn_capture_mock<F>(handler: F) -> String
+        where
+            F: Fn(http::HeaderMap, String) -> (http::StatusCode, String) + Send + Sync + 'static,
+        {
+            let handler = Arc::new(handler);
+            let app = axum::Router::new().route(
+                "/v1/responses",
+                axum::routing::post(move |headers: http::HeaderMap, body: String| {
+                    let handler = Arc::clone(&handler);
+                    async move { handler(headers, body) }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            format!("http://{addr}/v1/responses")
+        }
+
+        let model = "claude-sonnet-4.5";
+        let sys_pair = || {
+            vec![
+                Message::User(HistoryUserMessage::new("You are helpful.", model)),
+                Message::Assistant(HistoryAssistantMessage::new(
+                    HistoryAssistantMessage::SYSTEM_ACK,
+                )),
+            ]
+        };
+        let asst_sig = |content: &str, sig: &str| {
+            Message::Assistant(HistoryAssistantMessage {
+                assistant_response_message: AssistantMessage {
+                    message_id: Some(format!("mid-{sig}")),
+                    content: content.to_string(),
+                    tool_uses: None,
+                    reasoning_content: Some(ReasoningContent {
+                        reasoning_text: ReasoningText {
+                            text: format!("think-{sig}"),
+                            signature: sig.to_string(),
+                        },
+                    }),
+                },
+            })
+        };
+        let build_req = |conv: &str, history: Vec<Message>, current: &str| {
+            let req = KiroRequest {
+                conversation_state: ConversationState::new(conv)
+                    .with_agent_continuation_id("cont-1")
+                    .with_agent_task_type("vibe")
+                    .with_chat_trigger_type("MANUAL")
+                    .with_current_message(CurrentMessage::new(UserInputMessage::new(
+                        current, model,
+                    )))
+                    .with_history(history),
+                profile_arn: None,
+                additional_model_request_fields: None,
+            };
+            serde_json::to_string(&req).unwrap()
+        };
+        let cred_with_priority = |id: u64, token: &str, priority: u32| {
+            let mut cred = hammer_cred(id, token);
+            cred.priority = priority;
+            cred
+        };
+        let auth_of = |headers: &http::HeaderMap| {
+            headers
+                .get(AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string()
+        };
+
+        // 1. 普通模式：仅 UpstreamFeedback::completed() 提交；B 失败(429) → C 成功(200)，B 从未接管
+        {
+            let seen = Arc::new(parking_lot::Mutex::new(Vec::<(String, String)>::new()));
+            let seen_cb = Arc::clone(&seen);
+            let fail_b = Arc::new(AtomicBool::new(true));
+            let fail_b_cb = Arc::clone(&fail_b);
+            let url = spawn_capture_mock(move |headers, body| {
+                let auth = auth_of(&headers);
+                seen_cb.lock().push((auth.clone(), body));
+                if auth == "Bearer tok-b" && fail_b_cb.load(Ordering::Relaxed) {
+                    (
+                        http::StatusCode::TOO_MANY_REQUESTS,
+                        r#"{"message":"throttled-b"}"#.to_string(),
+                    )
+                } else {
+                    (http::StatusCode::OK, "ok".to_string())
+                }
+            })
+            .await;
+
+            let mut config = Config::default();
+            config.wrap_history_on_account_switch = true;
+            let (provider, _, _) = create_hammer_provider(
+                config,
+                vec![
+                    cred_with_priority(1, "tok-a", 1),
+                    cred_with_priority(2, "tok-b", 0),
+                    cred_with_priority(3, "tok-c", 2),
+                ],
+                url,
+            );
+            let provider = Arc::new(provider);
+            let conv = uuid::Uuid::new_v4().to_string();
+
+            // 第 1 轮在 A 上成功：未调 completed 或改报 refused/abnormal 均不写完成状态
+            let t1 = build_req(&conv, sys_pair(), "u1");
+            let resp1 = provider
+                .call_api_with_retry(&t1, false, false, &[1])
+                .await
+                .unwrap();
+            assert_eq!(resp1.credential_id, 1);
+            assert_eq!(resp1.route.wrap_boundary, None);
+            assert!(!seen.lock()[0].1.contains("<history>"));
+            let fb1 = UpstreamFeedback::new(Arc::clone(&provider), resp1.route);
+            assert_eq!(provider.affinity().last_completed(&conv), None);
+            fb1.refused("filtered");
+            fb1.abnormal("truncated");
+            assert_eq!(provider.affinity().last_completed(&conv), None);
+            fb1.completed();
+            assert_eq!(
+                provider.affinity().last_completed(&conv),
+                Some(CompletedState {
+                    account: 1,
+                    boundary: None
+                })
+            );
+
+            // 第 2 轮候选 [B, C]：B 429 失败 → C 200 成功，两发均全包且不含 A 签名
+            seen.lock().clear();
+            let mut h2 = sys_pair();
+            h2.push(Message::user("u1", model));
+            h2.push(asst_sig("a1", "SIG_A_TURN1"));
+            let t2 = build_req(&conv, h2, "u2");
+            let resp2 = provider
+                .call_api_with_retry(&t2, false, false, &[2, 3])
+                .await
+                .unwrap();
+            assert_eq!(resp2.credential_id, 3);
+            let b_c = resp2
+                .route
+                .wrap_boundary
+                .expect("switch to C must carry wrap_boundary");
+            assert_eq!(b_c.wrap_count, 2);
+            let captured = seen.lock().clone();
+            assert_eq!(captured.len(), 2);
+            assert_eq!(captured[0].0, "Bearer tok-b");
+            assert_eq!(captured[1].0, "Bearer tok-c");
+            for (_, wire) in &captured {
+                assert!(wire.contains("<history>"));
+                assert!(!wire.contains("SIG_A_TURN1"));
+            }
+            // 仅拿到 2xx 不调用 completed（或改报 refused/abnormal）不提交状态，B 也从未接管
+            let fb2_uncommitted = UpstreamFeedback::new(Arc::clone(&provider), resp2.route);
+            fb2_uncommitted.refused("content_filtered");
+            assert_eq!(
+                provider.affinity().last_completed(&conv),
+                Some(CompletedState {
+                    account: 1,
+                    boundary: None
+                })
+            );
+            // 单独一次成功请求调用 completed() 后才写入 (C, Some(b_c))
+            let resp2_ok = provider
+                .call_api_with_retry(&t2, false, false, &[3])
+                .await
+                .unwrap();
+            assert_eq!(resp2_ok.credential_id, 3);
+            assert_eq!(resp2_ok.route.wrap_boundary, Some(b_c));
+            UpstreamFeedback::new(Arc::clone(&provider), resp2_ok.route).completed();
+            assert_eq!(
+                provider.affinity().last_completed(&conv),
+                Some(CompletedState {
+                    account: 3,
+                    boundary: Some(b_c)
+                })
+            );
+        }
+
+        // 2. 普通模式：B 失败(429) → 回落 A 成功(200)（分别验证 A 无边界走原体、A 有边界回自己 carry 体）
+        {
+            let seen = Arc::new(parking_lot::Mutex::new(Vec::<(String, String)>::new()));
+            let seen_cb = Arc::clone(&seen);
+            let url = spawn_capture_mock(move |headers, body| {
+                let auth = auth_of(&headers);
+                seen_cb.lock().push((auth.clone(), body));
+                if auth == "Bearer tok-b" {
+                    (
+                        http::StatusCode::TOO_MANY_REQUESTS,
+                        r#"{"message":"throttled-b"}"#.to_string(),
+                    )
+                } else {
+                    (http::StatusCode::OK, "ok".to_string())
+                }
+            })
+            .await;
+
+            let mut config = Config::default();
+            config.wrap_history_on_account_switch = true;
+            let (provider, _, _) = create_hammer_provider(
+                config,
+                vec![
+                    cred_with_priority(1, "tok-a", 1),
+                    cred_with_priority(2, "tok-b", 0),
+                    cred_with_priority(3, "tok-c", 2),
+                ],
+                url,
+            );
+            let provider = Arc::new(provider);
+
+            // 2a: 快照 (A, None) 时 B 失败 → A 走原体（保留 A 签名，boundary=None）
+            let conv_raw = uuid::Uuid::new_v4().to_string();
+            let resp_init = provider
+                .call_api_with_retry(&build_req(&conv_raw, vec![], "u1"), false, false, &[1])
+                .await
+                .unwrap();
+            UpstreamFeedback::new(Arc::clone(&provider), resp_init.route).completed();
+            for _ in 0..crate::kiro::affinity::THROTTLE_UNBIND_THRESHOLD {
+                provider.affinity().on_upstream_throttled(&conv_raw, 1);
+            }
+            seen.lock().clear();
+            let h2 = vec![Message::user("u1", model), asst_sig("a1", "SIG_A_RAW_KEEP")];
+            let resp_fallback_raw = provider
+                .call_api_with_retry(&build_req(&conv_raw, h2, "u2"), false, false, &[1, 2])
+                .await
+                .unwrap();
+            assert_eq!(resp_fallback_raw.credential_id, 1);
+            assert_eq!(resp_fallback_raw.route.wrap_boundary, None);
+            let cap = seen.lock().clone();
+            assert_eq!(cap.len(), 2);
+            assert_eq!(cap[0].0, "Bearer tok-b");
+            assert!(cap[0].1.contains("<history>"));
+            assert!(!cap[0].1.contains("SIG_A_RAW_KEEP"));
+            assert_eq!(cap[1].0, "Bearer tok-a");
+            assert!(!cap[1].1.contains("<history>"));
+            assert!(cap[1].1.contains("SIG_A_RAW_KEEP"));
+
+            // 2b: 快照 (A, Some(b_a)) 时 B 失败 → A 回到自己的 carry 体而非裸原体
+            let conv_carry = uuid::Uuid::new_v4().to_string();
+            // 先在 C 完成第 1 轮，再换到 A 完成第 2 轮，得到真实 (A, Some(b_a))
+            let r_c1 = provider
+                .call_api_with_retry(&build_req(&conv_carry, vec![], "u1"), false, false, &[3])
+                .await
+                .unwrap();
+            UpstreamFeedback::new(Arc::clone(&provider), r_c1.route).completed();
+            let h_t2 = vec![Message::user("u1", model), asst_sig("c1", "SIG_C_PREFIX")];
+            let r_a2 = provider
+                .call_api_with_retry(
+                    &build_req(&conv_carry, h_t2.clone(), "u2"),
+                    false,
+                    false,
+                    &[1],
+                )
+                .await
+                .unwrap();
+            let b_a = r_a2
+                .route
+                .wrap_boundary
+                .expect("A switch must produce boundary");
+            UpstreamFeedback::new(Arc::clone(&provider), r_a2.route).completed();
+            for _ in 0..crate::kiro::affinity::THROTTLE_UNBIND_THRESHOLD {
+                provider.affinity().on_upstream_throttled(&conv_carry, 1);
+            }
+            seen.lock().clear();
+            let mut h_t3 = h_t2;
+            h_t3.push(Message::user("u2", model));
+            h_t3.push(asst_sig("a2", "SIG_A_TAIL_KEEP"));
+            let resp_fallback_carry = provider
+                .call_api_with_retry(&build_req(&conv_carry, h_t3, "u3"), false, false, &[1, 2])
+                .await
+                .unwrap();
+            assert_eq!(resp_fallback_carry.credential_id, 1);
+            assert_eq!(resp_fallback_carry.route.wrap_boundary, Some(b_a));
+            let cap = seen.lock().clone();
+            assert_eq!(cap.len(), 2);
+            assert_eq!(cap[0].0, "Bearer tok-b");
+            assert!(cap[0].1.contains("<history>"));
+            assert!(!cap[0].1.contains("SIG_C_PREFIX"));
+            assert!(!cap[0].1.contains("SIG_A_TAIL_KEEP"));
+            assert_eq!(cap[1].0, "Bearer tok-a");
+            assert!(cap[1].1.contains("<history>"));
+            assert!(!cap[1].1.contains("SIG_C_PREFIX"));
+            assert!(cap[1].1.contains("SIG_A_TAIL_KEEP"));
+        }
+
+        // 3. 普通模式：B carry 400 签名拒绝 → 定点剥离尾段坏签名 → 200 成功且保留边界与另一条签名
+        {
+            let seen = Arc::new(parking_lot::Mutex::new(Vec::<(String, String)>::new()));
+            let seen_cb = Arc::clone(&seen);
+            let b_carry_calls = Arc::new(AtomicUsize::new(0));
+            let b_carry_cb = Arc::clone(&b_carry_calls);
+            let reject_next_b = Arc::new(AtomicBool::new(false));
+            let reject_cb = Arc::clone(&reject_next_b);
+            let url = spawn_capture_mock(move |headers, body| {
+                let auth = auth_of(&headers);
+                seen_cb.lock().push((auth.clone(), body));
+                if auth == "Bearer tok-b" && reject_cb.load(Ordering::Relaxed) {
+                    let idx = b_carry_cb.fetch_add(1, Ordering::Relaxed);
+                    if idx == 0 {
+                        return (
+                            http::StatusCode::BAD_REQUEST,
+                            r#"{"error":{"message":"messages.5.content.0: Invalid `signature` in `thinking` block","type":"invalid_request","code":"kiro:thinking_signature_invalid"}}"#.to_string(),
+                        );
+                    }
+                }
+                (http::StatusCode::OK, "ok".to_string())
+            })
+            .await;
+
+            let mut config = Config::default();
+            config.wrap_history_on_account_switch = true;
+            let (provider, _, _) = create_hammer_provider(
+                config,
+                vec![
+                    cred_with_priority(1, "tok-a", 0),
+                    cred_with_priority(2, "tok-b", 1),
+                ],
+                url,
+            );
+            let provider = Arc::new(provider);
+            let conv = uuid::Uuid::new_v4().to_string();
+
+            // 第 1 轮 A 完成 → 第 2 轮切 B 完成建立边界 N=2
+            let r1 = provider
+                .call_api_with_retry(&build_req(&conv, sys_pair(), "u1"), false, false, &[1])
+                .await
+                .unwrap();
+            UpstreamFeedback::new(Arc::clone(&provider), r1.route).completed();
+            let mut h2 = sys_pair();
+            h2.push(Message::user("u1", model));
+            h2.push(asst_sig("a1", "SIG_A_OLD"));
+            let r2 = provider
+                .call_api_with_retry(&build_req(&conv, h2.clone(), "u2"), false, false, &[2])
+                .await
+                .unwrap();
+            let b1 = r2
+                .route
+                .wrap_boundary
+                .expect("switch to B must set boundary");
+            UpstreamFeedback::new(Arc::clone(&provider), r2.route).completed();
+
+            // 第 3 轮 B carry：包裹后 history[5]=B2(SIG_B_BAD), history[7]=B3(SIG_B_GOOD)
+            seen.lock().clear();
+            reject_next_b.store(true, Ordering::Relaxed);
+            let mut h3 = h2;
+            h3.push(Message::user("u2", model));
+            h3.push(asst_sig("b2", "SIG_B_BAD"));
+            h3.push(Message::user("u3", model));
+            h3.push(asst_sig("b3", "SIG_B_GOOD"));
+            let r3 = provider
+                .call_api_with_retry(&build_req(&conv, h3, "u4"), false, false, &[2])
+                .await
+                .unwrap();
+            assert_eq!(r3.credential_id, 2);
+            assert_eq!(r3.route.wrap_boundary, Some(b1));
+            assert_eq!(r3.signature_repair.rejected, vec!["SIG_B_BAD"]);
+            assert!(!r3.signature_repair.stripped_all);
+            let cap = seen.lock().clone();
+            assert_eq!(cap.len(), 2);
+            assert!(cap[0].1.contains("<history>"));
+            assert!(!cap[0].1.contains("SIG_A_OLD"));
+            assert!(cap[0].1.contains("SIG_B_BAD"));
+            assert!(cap[0].1.contains("SIG_B_GOOD"));
+            assert!(cap[1].1.contains("<history>"));
+            assert!(!cap[1].1.contains("SIG_A_OLD"));
+            assert!(!cap[1].1.contains("SIG_B_BAD"));
+            assert!(cap[1].1.contains("SIG_B_GOOD"));
+        }
+
+        // 4. 强灌模式：401 切号全包 + 同号 carry + 关开关恢复原体并清除边界
+        {
+            let seen = Arc::new(parking_lot::Mutex::new(Vec::<(String, String)>::new()));
+            let seen_cb = Arc::clone(&seen);
+            let fail_a_401 = Arc::new(AtomicBool::new(false));
+            let fail_a_cb = Arc::clone(&fail_a_401);
+            let url = spawn_capture_mock(move |headers, body| {
+                let auth = auth_of(&headers);
+                seen_cb.lock().push((auth.clone(), body));
+                if auth == "Bearer tok-a" && fail_a_cb.load(Ordering::Relaxed) {
+                    (http::StatusCode::UNAUTHORIZED, "unauthorized".to_string())
+                } else {
+                    (http::StatusCode::OK, "ok".to_string())
+                }
+            })
+            .await;
+
+            let mut config = Config::default();
+            config.wrap_history_on_account_switch = true;
+            let (provider, tm, _) = create_hammer_provider(
+                config,
+                vec![
+                    cred_with_priority(1, "tok-a", 0),
+                    cred_with_priority(2, "tok-b", 1),
+                ],
+                url,
+            );
+            tm.set_hammer_mode(Some(true), Some(15));
+            let provider = Arc::new(provider);
+            let conv = uuid::Uuid::new_v4().to_string();
+
+            // 强灌第 1 轮在 A 完成
+            let r1 = provider
+                .call_api_with_retry(&build_req(&conv, sys_pair(), "u1"), false, false, &[])
+                .await
+                .unwrap();
+            assert_eq!(r1.credential_id, 1);
+            UpstreamFeedback::new(Arc::clone(&provider), r1.route).completed();
+
+            // 强灌第 2 轮 A 返回 401 → 立即切到 B 并全包
+            seen.lock().clear();
+            fail_a_401.store(true, Ordering::Relaxed);
+            let mut h2 = sys_pair();
+            h2.push(Message::user("u1", model));
+            h2.push(asst_sig("a1", "SIG_A_HAMMER"));
+            let r2 = provider
+                .call_api_with_retry(&build_req(&conv, h2.clone(), "u2"), false, false, &[])
+                .await
+                .unwrap();
+            assert_eq!(r2.credential_id, 2);
+            let b_h = r2
+                .route
+                .wrap_boundary
+                .expect("hammer switch must set boundary");
+            assert_eq!(b_h.wrap_count, 2);
+            let cap = seen.lock().clone();
+            assert_eq!(cap.len(), 2);
+            assert_eq!(cap[0].0, "Bearer tok-a");
+            assert!(!cap[0].1.contains("<history>"));
+            assert_eq!(cap[1].0, "Bearer tok-b");
+            assert!(cap[1].1.contains("<history>"));
+            assert!(!cap[1].1.contains("SIG_A_HAMMER"));
+            UpstreamFeedback::new(Arc::clone(&provider), r2.route).completed();
+
+            // 强灌第 3 轮同号 B 续写：部分包裹保留 B 尾签名
+            seen.lock().clear();
+            let mut h3 = h2;
+            h3.push(Message::user("u2", model));
+            h3.push(asst_sig("b2", "SIG_B_HAMMER_TAIL"));
+            let r3 = provider
+                .call_api_with_retry(&build_req(&conv, h3.clone(), "u3"), false, false, &[2])
+                .await
+                .unwrap();
+            assert_eq!(r3.credential_id, 2);
+            assert_eq!(r3.route.wrap_boundary, Some(b_h));
+            let cap = seen.lock().clone();
+            assert_eq!(cap.len(), 1);
+            assert!(cap[0].1.contains("<history>"));
+            assert!(!cap[0].1.contains("SIG_A_HAMMER"));
+            assert!(cap[0].1.contains("SIG_B_HAMMER_TAIL"));
+
+            // 关闭开关：即使换号也发送原体，完成后清除截断边界
+            seen.lock().clear();
+            fail_a_401.store(false, Ordering::Relaxed);
+            provider
+                .affinity()
+                .set_wrap_history_on_account_switch(false);
+            let r_off = provider
+                .call_api_with_retry(&build_req(&conv, h3, "u3"), false, false, &[1])
+                .await
+                .unwrap();
+            assert_eq!(r_off.credential_id, 1);
+            assert_eq!(r_off.route.wrap_boundary, None);
+            let cap = seen.lock().clone();
+            assert_eq!(cap.len(), 1);
+            assert!(!cap[0].1.contains("<history>"));
+            assert!(cap[0].1.contains("SIG_A_HAMMER"));
+            assert!(cap[0].1.contains("SIG_B_HAMMER_TAIL"));
+            UpstreamFeedback::new(Arc::clone(&provider), r_off.route).completed();
+            assert_eq!(
+                provider.affinity().last_completed(&conv),
+                Some(CompletedState {
+                    account: 1,
+                    boundary: None
+                })
+            );
+        }
     }
 }

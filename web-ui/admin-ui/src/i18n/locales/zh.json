@@ -870,7 +870,7 @@
     "refusalGuardBlock": "拦截",
     "refusalGuardReply": "代答",
     "wrapHistoryOnAccountSwitch": "换号时包裹历史",
-    "wrapHistoryOnAccountSwitchDesc": "仅在本会话换到其他账号的请求中，把历史转为文本，移除历史推理和图片。本轮工具结果转为文字，保留本轮图片和工具定义。可能降低缓存命中率；下一轮同号时恢复原历史。",
+    "wrapHistoryOnAccountSwitchDesc": "换号时将旧历史转为文本，移除其中的推理、签名和图片；同号续写保留此边界，后续消息正常回放。跨边界的工具结果转为文字。历史不匹配时重新包裹全部历史，缓存命中可能变化。",
     "lastAccountCapacity": "上次完成账号记录上限",
     "lastAccountCapacityDesc": "默认 10000 条。减少时会立即删除最旧的记录。",
     "dumpKiroBody": "Kiro 请求体落盘取证(排除问题使用)",

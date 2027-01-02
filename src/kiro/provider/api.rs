@@ -62,9 +62,11 @@ impl UpstreamFeedback {
             .token_manager
             .report_response_completed(self.route.credential_id, self.route.model.as_deref());
         if let Some(keys) = &self.route.route_keys {
-            self.provider
-                .affinity
-                .on_completed(keys, self.route.credential_id);
+            self.provider.affinity.on_completed(
+                keys,
+                self.route.credential_id,
+                self.route.wrap_boundary,
+            );
         }
     }
 
@@ -85,6 +87,8 @@ pub struct UpstreamRoute {
     pub(super) endpoint: crate::kiro::endpoint::EndpointName,
     /// 会话亲和的键（conversationId 与前缀族）
     pub(super) route_keys: Option<crate::kiro::affinity::RouteKeys>,
+    /// 本次实际发送体对应的换号截断边界（仅完整响应后提交）
+    pub(super) wrap_boundary: Option<crate::kiro::affinity::WrapBoundary>,
     pub(super) model: Option<String>,
     /// 本次请求内第几次尝试（从 1 起）
     pub(super) attempt: u32,

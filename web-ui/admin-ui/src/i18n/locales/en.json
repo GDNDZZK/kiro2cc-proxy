@@ -870,7 +870,7 @@
     "refusalGuardBlock": "Block",
     "refusalGuardReply": "Reply",
     "wrapHistoryOnAccountSwitch": "Wrap history on account switch",
-    "wrapHistoryOnAccountSwitchDesc": "On a switch from the last account that completed a response, send prior turns as text without reasoning or images. Current tool results become text; current images and tools stay. Cache hits may drop. The next same-account request uses the original history.",
+    "wrapHistoryOnAccountSwitchDesc": "On account switch, send older turns as text without reasoning, signatures or images. Keep that boundary on later requests to the same account and replay newer turns normally. Tool results crossing the boundary become text. A mismatch rewraps all history. Cache hits may vary.",
     "lastAccountCapacity": "Last-account record limit",
     "lastAccountCapacityDesc": "Default: 10000 records. Lowering the limit immediately removes the oldest excess records.",
     "dumpKiroBody": "Dump Kiro Request Body",

@@ -28,6 +28,8 @@ server.env
 .env
 last-account.bin
 last-account.bin.tmp
+last-account-v2.bin
+last-account-v2.bin.tmp
 refusal-audit/
 
 # app/config sensitive files

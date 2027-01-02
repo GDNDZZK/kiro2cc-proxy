@@ -257,7 +257,7 @@ async fn main() {
     let affinity = kiro_provider.affinity();
     affinity
         .init_completion_ring(
-            throttle_data_dir.join("last-account.bin"),
+            throttle_data_dir.join(kiro::affinity::COMPLETION_FILE),
             config.last_account_capacity,
         )
         .await;
